@@ -123,9 +123,18 @@ function sizeText(bytes) {
     : `${Math.max(1, Math.ceil(bytes / 1024))} KB`;
 }
 
+function runInputs() {
+  return state.files.input.filter(
+    (item) => item.eligible &&
+      (!state.selected.input.size || state.selected.input.has(item.id)),
+  );
+}
+
 function syncControls() {
   const busy = state.busy || state.working || !state.connected;
-  const eligible = state.files.input.filter((item) => item.eligible).length;
+  const selectedInput = state.selected.input.size > 0;
+  const eligible = runInputs().length;
+  const scope = selectedInput ? "所选" : "全部";
   document
     .querySelectorAll("[data-lock]")
     .forEach((control) => (control.disabled = busy));
@@ -140,16 +149,21 @@ function syncControls() {
     $(kind + "-selected").textContent = selected
       ? `已选 ${selected} 项`
       : kind === "input"
-        ? "全部文件"
+        ? "未勾选"
         : "全部结果";
     const entries = flatten(state.files[kind]).filter((item) => !item.blocked);
     const checkbox = $("select-" + kind);
-    checkbox.disabled = !entries.length;
+    checkbox.disabled = busy || !entries.length;
     checkbox.checked =
       !!entries.length &&
       entries.every((item) => state.selected[kind].has(item.id));
     checkbox.indeterminate = selected > 0 && !checkbox.checked;
+    $(kind + "-list").querySelectorAll(".file-row").forEach((row) => {
+      row.querySelector("input").disabled = busy || row.classList.contains("blocked");
+    });
   }
+  $("cancel-input-selection").hidden = !selectedInput;
+  $("cancel-input-selection").disabled = busy;
   $("open-selected").disabled =
     state.selected.output.size !== 1 || !state.connected;
   $("drop-zone").setAttribute("aria-disabled", String(busy));
@@ -158,16 +172,23 @@ function syncControls() {
   $("start").querySelector("span").textContent = state.running
     ? "正在统计…"
     : eligible
-      ? `${state.phase === "ready" ? "开始统计" : "重新统计"} ${eligible} 份`
-      : "先添加考勤文件";
+      ? `${state.phase === "ready" ? "统计" : "重新统计"}${scope} ${eligible} 份`
+      : selectedInput ? "所选文件不可统计" : "先添加考勤文件";
+  $("run-scope").textContent = selectedInput
+    ? eligible
+      ? `仅统计勾选的 ${eligible} 份有效考勤；取消选择可统计全部。`
+      : "所选项目没有有效考勤，请勾选 .xlsx / .xlsm 原始文件。"
+    : eligible
+      ? `未勾选文件，将统计全部 ${eligible} 份有效考勤；勾选可只统计所选。`
+      : "勾选可只统计所选文件；未勾选时统计全部有效考勤。";
   if (state.phase === "ready" && state.connected && !state.working) {
     $("run-title").textContent = eligible ? "准备就绪" : "添加考勤，开始统计";
     $("run-status").textContent = state.files.config_error
       ? "请先修正规则配置，再开始统计。"
       : eligible
-        ? `已准备好 ${eligible} 份考勤，点击开始即可生成报表。`
-        : "选择文件、拖入文件，或在此页面按 Ctrl+V 粘贴。";
-    $("progress-count").textContent = eligible ? `${eligible} 份待统计` : "等待添加文件";
+        ? `将统计${scope} ${eligible} 份考勤，点击按钮即可生成报表。`
+        : selectedInput ? "请勾选可统计的原始考勤文件。" : "选择文件、拖入文件，或在此页面按 Ctrl+V 粘贴。";
+    $("progress-count").textContent = eligible ? `${scope} ${eligible} 份待统计` : selectedInput ? "所选文件不可统计" : "等待添加文件";
   }
   $("exit").disabled = state.running || state.working;
   $("show-dashboard").disabled = state.working || !state.connected;
@@ -194,7 +215,7 @@ async function refreshFiles(expandLatest = false) {
   renderFiles("input");
   renderFiles("output");
   $("input-count").textContent =
-    `${state.files.input.filter((item) => item.eligible).length} 份待统计`;
+    `共 ${state.files.input.filter((item) => item.eligible).length} 份可统计`;
   $("output-count").textContent = `${state.files.output.length} 个批次 / 结果`;
   if (state.files.config_error)
     showError(
@@ -333,6 +354,7 @@ function renderFiles(kind) {
 }
 
 function selectRow(kind, id, event, toggle = false) {
+  if (state.busy || state.working || !state.connected) return;
   const item = flatten(state.files[kind]).find((value) => value.id === id);
   if (item.blocked) return;
   const selected = state.selected[kind];
@@ -1206,9 +1228,14 @@ $("start").onclick = () =>
   perform(async () => {
     $("error-banner").hidden = true;
     detailsVisible(false);
-    await api("start");
+    await api("start", { identifiers: runInputs().map((item) => item.id) });
     await pollOnce();
   });
+$("cancel-input-selection").onclick = () => {
+  state.selected.input.clear();
+  renderFiles("input");
+  syncControls();
+};
 for (const kind of ["input", "output"]) {
   $("open-" + kind).onclick = () => perform(() => api("open_path", { kind }));
   $("remove-" + kind).onclick = () => perform(() => removeFiles(kind));

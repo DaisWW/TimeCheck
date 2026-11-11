@@ -184,7 +184,7 @@
               </div>
             </div>
             <div class="run-bottom">
-              <span>统计原始考勤列表中的全部有效文件，无需勾选。</span
+              <span id="run-scope" role="status">勾选可只统计所选文件；未勾选时统计全部有效考勤。</span
               ><button
                 id="toggle-details"
                 class="text-button"
@@ -223,7 +223,7 @@
                     <span class="subtle">导入钉钉导出的原始文档</span>
                   </div>
                 </div>
-                <span class="count" id="input-count">0 份待统计</span>
+                <span class="count" id="input-count">共 0 份可统计</span>
               </div>
               <div
                 class="drop-zone"
@@ -254,9 +254,17 @@
                     type="checkbox"
                     id="select-input"
                     aria-label="全选原始考勤"
-                  /><span id="input-selected">全部文件</span></label
+                  /><span id="input-selected">未勾选</span></label
                 >
                 <div>
+                  <button
+                    class="text-button"
+                    id="cancel-input-selection"
+                    hidden
+                    data-lock
+                  >
+                    取消选择</button
+                  >
                   <button
                     class="text-button danger"
                     id="remove-input"
@@ -270,7 +278,7 @@
                     disabled
                     data-lock
                   >
-                    清空
+                    清空目录
                   </button>
                 </div>
               </div>
@@ -328,7 +336,7 @@
                     disabled
                     data-lock
                   >
-                    清空
+                    清空目录
                   </button>
                 </div>
               </div>

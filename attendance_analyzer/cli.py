@@ -33,6 +33,7 @@ def main(
     argv: list[str] | None = None,
     *,
     output_dir: Path | None = None,
+    input_paths: list[Path] | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     stage: Callable[[str, str], None] | None = None,
 ) -> int:
@@ -71,7 +72,7 @@ def main(
         input_dir = Path.cwd().resolve() / "input"
 
     output_dir = Path(args.output).expanduser().resolve() if args.output else (output_dir or Path.cwd().resolve() / "output")
-    return _analyze_directory(input_dir, output_dir, config, progress=progress, stage=stage)
+    return _analyze_directory(input_dir, output_dir, config, input_paths=input_paths, progress=progress, stage=stage)
 
 
 def _analyze_directory(
@@ -79,6 +80,7 @@ def _analyze_directory(
     output_dir: Path,
     config: AppConfig,
     *,
+    input_paths: list[Path] | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     stage: Callable[[str, str], None] | None = None,
 ) -> int:
@@ -86,7 +88,8 @@ def _analyze_directory(
         print(f"找不到输入目录：{input_dir}", file=sys.stderr)
         return 2
 
-    input_paths = _find_input_files(input_dir, config)
+    if input_paths is None:
+        input_paths = _find_input_files(input_dir, config)
     if not input_paths:
         print(f"输入目录中没有可分析的 Excel：{input_dir}", file=sys.stderr)
         return 2

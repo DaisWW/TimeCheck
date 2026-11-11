@@ -311,10 +311,19 @@ class WebApi:
             return sorted(values, key=lambda row: row["date"])
 
     @endpoint
-    def start(self):
+    def start(self, identifiers=None):
         with self._exclusive():
             config = AppConfig.load(self._config_path)
             inputs = cli._find_input_files(self._directory("input"), config)
+            if identifiers is not None:
+                if not isinstance(identifiers, list) or not identifiers:
+                    raise ValueError("请至少勾选一份可统计的考勤文件。")
+                selected = {self._path("input", identifier) for identifier in identifiers}
+                invalid = selected.difference(inputs)
+                if invalid:
+                    raise ValueError("所选文件已不存在或不能参与统计：" + "、".join(path.name for path in sorted(invalid))
+                                     + "。请刷新列表后重新勾选。")
+                inputs = [path for path in inputs if path in selected]
             if not inputs:
                 raise ValueError("input 中没有可统计的考勤文件，请先添加 .xlsx / .xlsm 原始考勤。")
             for path in inputs:
@@ -337,7 +346,7 @@ class WebApi:
             try:
                 def run():
                     run_job(self._directory("input"), self._result, self._config_path,
-                            self._base / "logs", self._queue)
+                            self._base / "logs", self._queue, input_paths=inputs)
                     # 即使浏览器已关闭，也要收取完成事件，让空闲监控能退出。
                     self.poll()
 

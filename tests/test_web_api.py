@@ -119,6 +119,46 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(self.api._phase, "error")
         self.assertTrue(self.api.close()["ok"])
 
+    def test_selected_single_and_multiple_files_leave_unselected_workbooks_unprocessed(self):
+        self.ok(self.api.files())
+        for name in ("1月.xlsx", "2月.xlsm", "3月.xlsx"):
+            workbook = valid_workbook()
+            workbook.save(self.base / "input" / name)
+            workbook.close()
+        unselected = self.base / "input/未勾选.xlsx"
+        unselected.write_bytes(b"invalid workbook must not be read")
+        for identifiers in (["2月.xlsm"], ["3月.xlsx", "1月.xlsx", "1月.xlsx"]):
+            with self.subTest(identifiers=identifiers):
+                self.ok(self.api.start(identifiers))
+                deadline = time.monotonic() + 15
+                status = self.ok(self.api.poll())
+                while status["running"] and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                    status = self.ok(self.api.poll())
+                count = len(set(identifiers))
+                self.assertEqual((status["phase"], status["completed"], status["total"]), ("success", count, count))
+                reports = self.ok(self.api.files())["output"][0]["children"]
+                self.assertEqual({item["name"] for item in reports},
+                                 {f"{Path(name).stem}_加班分析.xlsx" for name in identifiers})
+                self.assertNotIn(unselected.name, status["log"])
+                self.assertEqual(bool(status["report_id"]), count == 1)
+        self.assertEqual(unselected.read_bytes(), b"invalid workbook must not be read")
+
+    def test_invalid_or_empty_selection_never_falls_back_to_all_files(self):
+        self.ok(self.api.files())
+        for name in ("有效.xlsx", "说明.txt", "~$临时.xlsx", "旧_加班分析.xlsx"):
+            (self.base / "input" / name).touch()
+        (self.base / "input/子目录").mkdir()
+        (self.base / "input/子目录/隐藏.xlsx").touch()
+        for identifiers in ([], "有效.xlsx", [None], ["消失.xlsx"], ["说明.txt"], ["~$临时.xlsx"],
+                            ["旧_加班分析.xlsx"], ["子目录/隐藏.xlsx"], ["有效.xlsx", "消失.xlsx"],
+                            ["../config.json"]):
+            with self.subTest(identifiers=identifiers), patch("attendance_analyzer.web_api.Thread") as worker:
+                self.assertFalse(self.api.start(identifiers)["ok"])
+                worker.assert_not_called()
+                self.assertFalse(self.api._running)
+        self.assertFalse(list((self.base / "output").iterdir()))
+
     def test_stage_elapsed_and_single_report_open_reset_for_the_next_run(self):
         self.ok(self.api.files())
         (self.base / "input/考勤.xlsx").touch()

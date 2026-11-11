@@ -28,7 +28,8 @@ class _RunLog(io.TextIOBase):
             self.stream.flush()
 
 
-def run_job(input_path: Path, output_dir: Path, config_path: Path, log_dir: Path, events: Queue) -> None:
+def run_job(input_path: Path, output_dir: Path, config_path: Path, log_dir: Path, events: Queue,
+            *, input_paths: list[Path] | None = None) -> None:
     """在工作线程运行；状态与日志通过队列交给工作台服务。"""
     completed = total = 0
     code = 5
@@ -50,7 +51,7 @@ def run_job(input_path: Path, output_dir: Path, config_path: Path, log_dir: Path
                 try:
                     code = cli.main(
                         [str(input_path), "-c", str(config_path)],
-                        output_dir=output_dir, progress=progress,
+                        output_dir=output_dir, input_paths=input_paths, progress=progress,
                         stage=lambda key, detail: events.put(("stage", key, detail)),
                     )
                 except Exception:
