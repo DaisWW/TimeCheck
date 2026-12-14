@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import re
+
+from .time_utils import minutes_between
 
 
 LEAVE_KEYWORDS = ("请假", "年假", "事假", "病假", "婚假", "调休", "外出", "出差")
@@ -35,61 +38,62 @@ class LeaveApprovalInterval:
 
 @dataclass(frozen=True)
 class ApprovalParseIssue:
-    kind: str
     message: str
     blocks_summary: bool = True
     start: datetime | None = None
     end: datetime | None = None
 
 
+@dataclass(frozen=True)
+class ParsedApprovals:
+    overtime: tuple[OvertimeApprovalInterval, ...] = ()
+    leave: tuple[LeaveApprovalInterval, ...] = ()
+    issues: tuple[ApprovalParseIssue, ...] = ()
+
+
+_EMPTY_APPROVALS = ParsedApprovals()
+
+
 def parse_overtime_approval_intervals(text: str, year: int) -> list[OvertimeApprovalInterval]:
-    overtime, _, _ = _parse_approval_text(text, year)
-    return overtime
+    return list(parse_approvals(text, year).overtime)
 
 
 def parse_leave_approval_intervals(text: str, year: int) -> list[LeaveApprovalInterval]:
-    _, leave, _ = _parse_approval_text(text, year)
-    return leave
+    return list(parse_approvals(text, year).leave)
 
 
 def approval_parse_issues(text: str, year: int) -> list[ApprovalParseIssue]:
-    _, _, issues = _parse_approval_text(text, year)
-    return issues
+    return list(parse_approvals(text, year).issues)
 
 
-def interval_union_minutes(intervals: list[OvertimeApprovalInterval | LeaveApprovalInterval]) -> int:
-    if not intervals:
-        return 0
-
-    sorted_intervals = sorted((interval.start, interval.end) for interval in intervals)
+def merge_intervals(intervals: Iterable[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
     merged: list[tuple[datetime, datetime]] = []
-    for start, end in sorted_intervals:
+    for start, end in sorted(intervals):
         if not merged or start > merged[-1][1]:
             merged.append((start, end))
-            continue
-        merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-
-    return sum(int((end - start).total_seconds() // 60) for start, end in merged)
+        elif end > merged[-1][1]:
+            merged[-1] = (merged[-1][0], end)
+    return merged
 
 
 def overlapping_interval_minutes(
     start: datetime,
     end: datetime,
-    intervals: list[OvertimeApprovalInterval | LeaveApprovalInterval],
+    intervals: Sequence[LeaveApprovalInterval],
 ) -> int:
-    if end <= start:
+    if end <= start or not intervals:
         return 0
-    overlaps = [
-        OvertimeApprovalInterval(start=max(start, interval.start), end=min(end, interval.end))
+    overlaps = merge_intervals(
+        (max(start, interval.start), min(end, interval.end))
         for interval in intervals
         if interval.start < end and interval.end > start
-    ]
-    return interval_union_minutes(overlaps)
+    )
+    return sum(minutes_between(left, right) for left, right in overlaps)
 
 
-def _parse_approval_text(
-    text: str, year: int
-) -> tuple[list[OvertimeApprovalInterval], list[LeaveApprovalInterval], list[ApprovalParseIssue]]:
+def parse_approvals(text: str, year: int) -> ParsedApprovals:
+    if not text:
+        return _EMPTY_APPROVALS
     overtime: list[OvertimeApprovalInterval] = []
     leave: list[LeaveApprovalInterval] = []
     issues: list[ApprovalParseIssue] = []
@@ -103,7 +107,6 @@ def _parse_approval_text(
         if interval_match is None:
             issues.append(
                 ApprovalParseIssue(
-                    kind="未知或格式错误",
                     message=f"审批无法完整解析：{part!r}。应为已知审批类型 + MM-DD HH:MM到MM-DD HH:MM，可附数字时长；多项用逗号、分号或换行分隔。",
                 )
             )
@@ -120,7 +123,6 @@ def _parse_approval_text(
         except ValueError:
             issues.append(
                 ApprovalParseIssue(
-                    kind=kind,
                     message=f"{kind}审批的日期或时间无效，未参与自动计算。",
                 )
             )
@@ -129,13 +131,11 @@ def _parse_approval_text(
         supplement = kind in {"补卡", "补卡申请"}
         if end < start or (end == start and not supplement):
             issues.append(ApprovalParseIssue(
-                kind=kind,
                 message=f"{kind}审批结束时间必须晚于开始时间；不自动补一天。跨午夜请写次日日期，跨年请写完整年份。",
             ))
             continue
         if supplement:
             issues.append(ApprovalParseIssue(
-                kind=kind,
                 message="存在补卡申请；当前不会自动用审批替代原始打卡，请 HR 确认后补卡并重新统计。",
                 blocks_summary=False,
                 start=start,
@@ -147,7 +147,7 @@ def _parse_approval_text(
         else:
             leave.append(LeaveApprovalInterval(kind=kind, start=start, end=end))
 
-    return overtime, leave, issues
+    return ParsedApprovals(tuple(overtime), tuple(leave), tuple(issues))
 
 
 def _parse_datetime(date_text: str, time_text: str, year: int) -> datetime:

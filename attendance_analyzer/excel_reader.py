@@ -11,9 +11,10 @@ from openpyxl.worksheet._reader import WorksheetReader
 from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
-from .approval import LEAVE_KEYWORDS, approval_parse_issues
+from .approval import LEAVE_KEYWORDS
 from .config import AppConfig
-from .models import AttendanceData, DailyAttendance, InputIssue, PunchRecord
+from .models import AttendanceData, DailyAttendance, InputIssue, PunchRecord, person_key
+from .models import fallback_punches as fallback_punches
 from .time_utils import combine_date_time, parse_date_text, parse_datetime, parse_shift_times
 
 
@@ -126,11 +127,13 @@ class DingTalkWorkbookReader:
             end_time_text = _cell(sheet, row, headers, "下班1打卡时间")
             approval_text = _cell(sheet, row, headers, "关联的审批单")
             self._validate_row_fields(sheet, row, headers, DAILY_FIELDS, name, user_id, work_date, input_issues)
-            for field_name, time_text in (
-                ("上班1打卡时间", start_time_text),
-                ("下班1打卡时间", end_time_text),
+            first = combine_date_time(work_date, start_time_text)
+            last = combine_date_time(work_date, end_time_text)
+            for field_name, time_text, stamp in (
+                ("上班1打卡时间", start_time_text, first),
+                ("下班1打卡时间", end_time_text, last),
             ):
-                if time_text and combine_date_time(work_date, time_text) is None:
+                if time_text and stamp is None:
                     input_issues.append(
                         _input_issue(
                             sheet,
@@ -146,7 +149,56 @@ class DingTalkWorkbookReader:
                             issue_type="解析问题",
                         )
                     )
-            approval_issues = approval_parse_issues(approval_text, work_date.year) if approval_text else []
+            additional_punches = []
+            for prefix in ("上班2", "下班2", "上班3", "下班3"):
+                time_field, result_field = prefix + "打卡时间", prefix + "打卡结果"
+                if time_field not in headers:
+                    # 保留上/下班列的位置，避免只有下班2时被识别为上班2。
+                    additional_punches.append(("", ""))
+                    continue
+                value = _cell(sheet, row, headers, time_field)
+                result_value = _cell(sheet, row, headers, result_field)
+                self._validate_row_fields(sheet, row, headers, (time_field,), name, user_id, work_date, input_issues)
+                if result_field in headers:
+                    self._validate_row_fields(sheet, row, headers, (result_field,), name, user_id, work_date, input_issues)
+                timestamp = combine_date_time(work_date, value)
+                if value and (timestamp is None or (timestamp.date() - work_date).days not in (0, 1)):
+                    input_issues.append(_input_issue(
+                        sheet, row, name, user_id, work_date, time_field, value,
+                        "额外打卡时间无法解析或不属于考勤当天/次日。", "无法确认首末有效打卡。", "核对该打卡时间。",
+                    ))
+                additional_punches.append((value, result_value))
+            if ((first and (first.date() - work_date).days not in (0, 1))
+                or (last and (last.date() - work_date).days not in (0, 1))
+                or (first and last and last <= first)):
+                input_issues.append(_input_issue(
+                    sheet, row, name, user_id, work_date, "上下班打卡时间",
+                    f"{start_time_text} → {end_time_text}",
+                    "上下班日期或先后顺序异常；次日打卡请明确写次日，不自动交换上下班。",
+                    "无法自动计算。", "核对日期及上下班方向。",
+                ))
+            shift = _cell(sheet, row, headers, "班次")
+            if not shift and (start_time_text or end_time_text or approval_text or any(value for value, _ in additional_punches)):
+                input_issues.append(_input_issue(
+                    sheet, row, name, user_id, work_date, "班次", shift,
+                    "有打卡或审批但缺少班次，不能默认按工作日计算。",
+                    "无法确认日期类型或工作时段。", "补齐当天排班。",
+                ))
+
+            day = DailyAttendance(
+                employee_name=name,
+                user_id=user_id,
+                work_date=work_date,
+                shift=shift,
+                start_time_text=start_time_text,
+                start_result=_cell(sheet, row, headers, "上班1打卡结果"),
+                end_time_text=end_time_text,
+                end_result=_cell(sheet, row, headers, "下班1打卡结果"),
+                approval_text=approval_text,
+                source_row=row,
+                additional_punches=tuple(additional_punches),
+            )
+            approval_issues = day.approvals.issues
             if approval_issues:
                 messages = list(dict.fromkeys(issue.message for issue in approval_issues))
                 blocks_summary = any(issue.blocks_summary for issue in approval_issues)
@@ -167,65 +219,10 @@ class DingTalkWorkbookReader:
                     )
                 )
 
-            additional_punches = []
-            for prefix in ("上班2", "下班2", "上班3", "下班3"):
-                time_field, result_field = prefix + "打卡时间", prefix + "打卡结果"
-                if time_field not in headers:
-                    # 保留上/下班列的位置，避免只有下班2时被识别为上班2。
-                    additional_punches.append(("", ""))
-                    continue
-                value = _cell(sheet, row, headers, time_field)
-                result_value = _cell(sheet, row, headers, result_field)
-                self._validate_row_fields(sheet, row, headers, (time_field,), name, user_id, work_date, input_issues)
-                if result_field in headers:
-                    self._validate_row_fields(sheet, row, headers, (result_field,), name, user_id, work_date, input_issues)
-                timestamp = combine_date_time(work_date, value)
-                if value and (timestamp is None or (timestamp.date() - work_date).days not in (0, 1)):
-                    input_issues.append(_input_issue(
-                        sheet, row, name, user_id, work_date, time_field, value,
-                        "额外打卡时间无法解析或不属于考勤当天/次日。", "无法确认首末有效打卡。", "核对该打卡时间。",
-                    ))
-                additional_punches.append((value, result_value))
-            first = combine_date_time(work_date, start_time_text)
-            last = combine_date_time(work_date, end_time_text)
-            if ((first and (first.date() - work_date).days not in (0, 1))
-                or (last and (last.date() - work_date).days not in (0, 1))
-                or (first and last and last <= first)):
-                input_issues.append(_input_issue(
-                    sheet, row, name, user_id, work_date, "上下班打卡时间",
-                    f"{start_time_text} → {end_time_text}",
-                    "上下班日期或先后顺序异常；次日打卡请明确写次日，不自动交换上下班。",
-                    "无法自动计算。", "核对日期及上下班方向。",
-                ))
-            shift = _cell(sheet, row, headers, "班次")
-            if not shift and (start_time_text or end_time_text or approval_text or any(value for value, _ in additional_punches)):
-                input_issues.append(_input_issue(
-                    sheet, row, name, user_id, work_date, "班次", shift,
-                    "有打卡或审批但缺少班次，不能默认按工作日计算。",
-                    "无法确认日期类型或工作时段。", "补齐当天排班。",
-                ))
-
-            start_result = _cell(sheet, row, headers, "上班1打卡结果")
-            end_result = _cell(sheet, row, headers, "下班1打卡结果")
-            punches = [(start_time_text, start_result), (end_time_text, end_result), *additional_punches]
-            for prefix, (stamp, status) in zip(("上班1", "下班1", "上班2", "下班2", "上班3", "下班3"), punches):
+            for prefix, (stamp, status) in zip(("上班1", "下班1", "上班2", "下班2", "上班3", "下班3"), day.punch_fields):
                 if stamp and status in ("缺卡", "未打卡"):
                     input_issues.append(_punch_warning(sheet, row, name, user_id, work_date, prefix, stamp, status))
-            rows.append(
-                DailyAttendance(
-                    employee_name=name,
-                    user_id=user_id,
-                    work_date=work_date,
-                    shift=shift,
-                    start_time_text=start_time_text,
-                    start_result=start_result,
-                    end_time_text=end_time_text,
-                    end_result=end_result,
-                    approval_text=approval_text,
-                    source_row=row,
-                    additional_punches=tuple(additional_punches),
-                )
-            )
+            rows.append(day)
         return rows
 
     def _read_raw_punches(
@@ -326,7 +323,7 @@ class DingTalkWorkbookReader:
                 )
 
             # 跨午夜的下班卡在“打卡时间”属于次日，但钉钉的“考勤日期”明确归属前一考勤日。
-            key = (_person_key(user_id, name), attendance_date)
+            key = (person_key(user_id, name), attendance_date)
             grouped[key].append(
                 PunchRecord(
                     employee_name=name,
@@ -367,8 +364,8 @@ class DingTalkWorkbookReader:
         keys = {}
         employee_names = {}
         for day in days:
-            employee_key = person_key(day.user_id, day.employee_name)
-            key = (employee_key, day.work_date)
+            key = day.key
+            employee_key = key[0]
             if not day.shift and grouped.get(key):
                 issues.append(_input_issue(
                     daily_sheet, day.source_row, day.employee_name, day.user_id, day.work_date, "班次", "",
@@ -525,32 +522,3 @@ def _punch_warning(sheet, row, name, user_id, work_date, prefix, stamp, result):
         f"有打卡时间 {stamp}，结果却为{result}。", "保留打卡时间，按实际有效卡配对。",
         "请在钉钉中核对打卡状态。", issue_type="打卡状态警告", blocks_summary=False,
     )
-
-
-def _person_key(user_id: str, name: str) -> str:
-    return user_id.strip() or name.strip()
-
-
-def fallback_punches(day: DailyAttendance) -> list[PunchRecord]:
-    punches: list[PunchRecord] = []
-    fields = ((day.start_time_text, day.start_result), (day.end_time_text, day.end_result), *day.additional_punches)
-    for index, (value, result) in enumerate(fields):
-        timestamp = combine_date_time(day.work_date, value)
-        if timestamp is None:
-            continue
-        punches.append(
-            PunchRecord(
-                employee_name=day.employee_name,
-                user_id=day.user_id,
-                occurred_at=timestamp,
-                result=result,
-                source_row=day.source_row,
-                direction="上班" if index % 2 == 0 else "下班",
-            )
-        )
-    punches.sort(key=lambda punch: punch.occurred_at)
-    return punches
-
-
-def person_key(user_id: str, name: str) -> str:
-    return _person_key(user_id, name)

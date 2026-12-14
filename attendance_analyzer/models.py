@@ -2,6 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from functools import cached_property
+
+from .approval import ParsedApprovals, parse_approvals
+from .time_utils import combine_date_time
+
+
+def person_key(user_id: str, name: str) -> str:
+    return user_id.strip() or name.strip()
 
 
 @dataclass(frozen=True)
@@ -27,6 +35,30 @@ class DailyAttendance:
     approval_text: str = ""
     source_row: int = 0
     additional_punches: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def key(self) -> tuple[str, date]:
+        return person_key(self.user_id, self.employee_name), self.work_date
+
+    @cached_property
+    def approvals(self) -> ParsedApprovals:
+        return parse_approvals(self.approval_text, self.work_date.year)
+
+    @property
+    def punch_fields(self) -> tuple[tuple[str, str], ...]:
+        return (self.start_time_text, self.start_result), (self.end_time_text, self.end_result), *self.additional_punches
+
+
+def fallback_punches(day: DailyAttendance) -> list[PunchRecord]:
+    punches = []
+    for index, (value, result) in enumerate(day.punch_fields):
+        timestamp = combine_date_time(day.work_date, value)
+        if timestamp is not None:
+            punches.append(PunchRecord(
+                day.employee_name, day.user_id, timestamp, result, day.source_row,
+                direction="上班" if index % 2 == 0 else "下班",
+            ))
+    return sorted(punches, key=lambda punch: punch.occurred_at)
 
 
 @dataclass(frozen=True)

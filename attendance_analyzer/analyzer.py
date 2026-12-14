@@ -3,12 +3,13 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime, time
 from pathlib import Path
 
-from .approval import BUSINESS_ATTENDANCE_TYPES, approval_parse_issues, parse_leave_approval_intervals
+from .approval import BUSINESS_ATTENDANCE_TYPES, LeaveApprovalInterval
 from .config import AppConfig
-from .excel_reader import DingTalkWorkbookReader, person_key
-from .models import AttendanceData, InputIssue, OvertimeResult
+from .excel_reader import DingTalkWorkbookReader
+from .models import AttendanceData, InputIssue, OvertimeResult, person_key
 from .rules import OvertimeRule
 
 
@@ -25,54 +26,51 @@ class AttendanceAnalyzer:
             self._stage("read", "正在读取和校验考勤文件")
         data = self._reader.read(input_path)
         results: list[OvertimeResult] = []
-        multiday = defaultdict(set)
+        multiday: dict[str, set[LeaveApprovalInterval]] = defaultdict(set)
         for day in data.daily_records:
-            if day.approval_text:
-                for item in parse_leave_approval_intervals(day.approval_text, day.work_date.year):
-                    if item.kind not in BUSINESS_ATTENDANCE_TYPES and item.start.date() < item.end.date():
-                        multiday[person_key(day.user_id, day.employee_name)].add(item)
+            for item in day.approvals.leave:
+                if item.kind not in BUSINESS_ATTENDANCE_TYPES and item.start.date() < item.end.date():
+                    multiday[day.key[0]].add(item)
 
         if self._stage:
             self._stage("calculate", f"正在计算 {len(data.daily_records)} 条考勤记录")
         for index, day in enumerate(data.daily_records, 1):
-            key = (person_key(day.user_id, day.employee_name), day.work_date)
+            key = day.key
             punches = data.raw_punches.get(key, [])
-            carried = tuple(
-                item for item in multiday.get(key[0], ())
-                if item.start.date() < day.work_date <= item.end.date()
-                and (item.end.date() != day.work_date or item.end.hour or item.end.minute)
-            )
+            carried = ()
+            if key[0] in multiday:
+                midnight = datetime.combine(day.work_date, time.min)
+                carried = tuple(item for item in multiday[key[0]] if item.start < midnight < item.end)
             results.append(self._overtime_rule.calculate(day, punches, carried_leave=carried))
             if self._stage and index % 100 == 0:
                 self._stage("calculate", f"已计算 {index} / {len(data.daily_records)} 条考勤记录")
 
-        results, self.last_input_issues = self._resolve_input_issues(data, results)
+        self.last_input_issues = self._resolve_input_issues(data, results)
         return self._allocate_monthly_late_grace(results)
 
     def _resolve_input_issues(
         self, data: AttendanceData, results: list[OvertimeResult]
-    ) -> tuple[list[OvertimeResult], list[InputIssue]]:
-        by_day = {
-            (person_key(day.user_id, day.employee_name), day.work_date): (index, day)
-            for index, day in enumerate(data.daily_records)
-        }
+    ) -> list[InputIssue]:
+        """仅将已核对的提示写入当日备注，返回仍需处理的输入问题。"""
+        if not data.input_issues:
+            return []
+        by_day = {day.key: index for index, day in enumerate(data.daily_records)}
         pending: list[InputIssue] = []
         notes: dict[int, list[str]] = defaultdict(list)
         excluded_rows: dict[int, list[int]] = defaultdict(list)
         for issue in data.input_issues:
             key = (person_key(issue.user_id, issue.employee_name), issue.work_date)
-            matched_day = by_day.get(key)
-            if matched_day is None or not results[matched_day[0]].punch_pair_complete:
+            index = by_day.get(key)
+            if index is None or not results[index].punch_pair_complete:
                 pending.append(issue)
                 continue
-            index, day = matched_day
             if (issue.issue_type == "原始数据被规则排除"
                 and issue.raw_value.replace("：", ":") == "打卡无效:此记录已被更新"):
                 excluded_rows[index].append(issue.source_row)
                 continue
             if (issue.source_sheet == self._config.sheets.daily_sheet
                 and issue.field_name == "关联的审批单" and issue.issue_type == "业务待确认"):
-                supplements = approval_parse_issues(day.approval_text, day.work_date.year)
+                supplements = data.daily_records[index].approvals.issues
                 approved_times = results[index].approved_supplement_times
                 resolved = [
                     item for item in supplements
@@ -100,7 +98,7 @@ class AttendanceAnalyzer:
             )
         for index, messages in notes.items():
             results[index] = replace(results[index], notes=results[index].notes + messages)
-        return results, pending
+        return pending
 
     def _allocate_monthly_late_grace(self, results: list[OvertimeResult]) -> list[OvertimeResult]:
         grouped: dict[tuple[str, int, int], list[int]] = defaultdict(list)

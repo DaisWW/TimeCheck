@@ -103,13 +103,6 @@ def combine_date_time(work_date: date, value: Any) -> datetime | None:
     return result
 
 
-def combine_with_possible_next_day(work_date: date, clock: time, after: datetime | None = None) -> datetime:
-    value = datetime.combine(work_date, clock)
-    if after is not None and value < after:
-        return value + timedelta(days=1)
-    return value
-
-
 def round_minutes(minutes: int, unit: int, mode: str) -> int:
     if unit <= 1 or minutes <= 0:
         return max(minutes, 0)

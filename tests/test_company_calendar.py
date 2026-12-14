@@ -134,6 +134,18 @@ class CompanyCalendarInputTest(unittest.TestCase):
 
 
 class CompanyHolidayRuleTest(unittest.TestCase):
+    def test_unscheduled_day_skips_company_holiday_details(self):
+        day = DailyAttendance("Alice", "u1", DAY, "")
+        for period in ("上午", "下午", "全天"):
+            with self.subTest(period=period):
+                config = calendar_config(period)
+                result = OvertimeRule(config).calculate(day, [])
+                self.assertEqual(result.overtime_type, "未排班")
+                self.assertEqual(result.required_work_minutes, 0)
+                self.assertEqual((result.company_holiday_period, result.company_holiday_note), ("", ""))
+                dinner = config.rest_day if period == "全天" else config.overtime
+                self.assertEqual(result.dinner_break_minutes, dinner.dinner_break_minutes)
+
     def test_full_day_exempts_workday_leave_lateness_and_punches(self):
         config, result = calculate("全天", approval="事假10-19 09:00到10-19 18:30")
         self.assertEqual(result.overtime_type, "休息日")

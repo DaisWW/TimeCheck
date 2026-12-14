@@ -16,7 +16,7 @@ from openpyxl.writer.excel import ExcelWriter
 
 from .config import AppConfig
 from .models import InputIssue, OvertimeResult
-from .rules import NON_DEDUCTIBLE_LEAVE_TYPES
+from .workday import NON_DEDUCTIBLE_LEAVE_TYPES
 from .time_utils import fmt_dt, fmt_time
 
 
