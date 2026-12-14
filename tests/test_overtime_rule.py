@@ -680,6 +680,28 @@ class OvertimeRuleTest(unittest.TestCase):
         self.assertEqual(result.overtime_type, "节假日")
         self.assertEqual(result.dinner_break_minutes, 0)
 
+    def test_monthly_late_grace_uses_date_order_within_employee_and_month(self):
+        config = AppConfig()
+        rule = OvertimeRule(config)
+        results = [
+            rule.calculate(DailyAttendance("Alice", user_id, day, "A", start_time_text=start), [])
+            for user_id, day, start in (
+                ("u1", date(2026, 7, 3), "10:08"),
+                ("u1", date(2026, 8, 1), "10:08"),
+                ("u2", date(2026, 7, 3), "10:08"),
+                ("u1", date(2026, 7, 2), "09:45"),
+                ("u1", date(2026, 7, 1), "10:25"),
+            )
+        ]
+
+        allocated = AttendanceAnalyzer(config)._allocate_monthly_late_grace(results)
+
+        self.assertEqual([item.late_occurrence_number for item in allocated], [2, 1, 1, 0, 1])
+        self.assertEqual([item.late_grace_minutes for item in allocated], [5, 8, 8, 0, 25])
+        self.assertEqual(allocated[0].late_chargeable_minutes, 3)
+        self.assertEqual(allocated[3].late_status, "无迟到")
+        self.assertEqual(results[0].late_occurrence_number, 0)
+
     def test_monthly_late_grace_handles_45_minute_late(self):
         rule = OvertimeRule(AppConfig())
         results = []
