@@ -6,14 +6,13 @@ from datetime import date, datetime, time, timedelta
 from .approval import (
     BUSINESS_ATTENDANCE_TYPES,
     LeaveApprovalInterval,
-    OvertimeApprovalInterval,
     overlapping_interval_minutes,
     parse_leave_approval_intervals,
     parse_overtime_approval_intervals,
 )
 from .config import AppConfig
 from .excel_reader import fallback_punches
-from .models import DailyAttendance, OvertimeResult, PunchRecord
+from .models import DailyAttendance, OvertimeApprovalCheck, OvertimeResult, PunchRecord
 from .time_utils import minutes_between, parse_shift_times, round_minutes
 
 
@@ -25,25 +24,43 @@ class OvertimeRule:
     def __init__(self, config: AppConfig):
         self._config = config
 
-    def calculate(self, day: DailyAttendance, raw_punches: list[PunchRecord]) -> OvertimeResult:
+    def calculate(
+        self, day: DailyAttendance, raw_punches: list[PunchRecord], *, carried_leave: tuple[LeaveApprovalInterval, ...] = ()
+    ) -> OvertimeResult:
+        if not day.shift.strip():
+            return replace(self._empty_result(day, "无排班，跳过统计"), overtime_type="未排班", required_work_minutes=0)
         notes: list[str] = []
         overtime_type = self._overtime_type(day)
         raw_punch_count = len(raw_punches)
-        valid_raw_punches = self._valid_punches(raw_punches)
-        valid_raw_punch_count = len(valid_raw_punches)
-        punches = valid_raw_punches
+        punches = self._valid_punches(raw_punches)
+        valid_raw_punch_count = len(punches)
         used_daily_fallback = False
-        if len({punch.occurred_at for punch in punches}) < 2:
-            fallback = self._valid_punches(fallback_punches(day))
-            if len({punch.occurred_at for punch in fallback}) >= 2 or (fallback and not punches):
-                punches = fallback
-                notes.append("使用每日统计打卡时间兜底")
+        daily = None
+        if not punches or punches[0].occurred_at == punches[-1].occurred_at:
+            daily = self._valid_punches(fallback_punches(day))
+            extra = [p for p in daily if not punches or p.occurred_at != punches[0].occurred_at]
+            if extra:
+                punches = sorted(punches + extra, key=lambda p: p.occurred_at)
+                notes.append("原始记录不足，合并每日统计的有效打卡")
                 used_daily_fallback = True
 
-        punch_pair_complete = len({punch.occurred_at for punch in punches}) >= 2
         first_clock_in = punches[0].occurred_at if punches else None
-        start_known = bool(day.start_time_text.strip()) or punch_pair_complete
-        leave_intervals = parse_leave_approval_intervals(day.approval_text, day.work_date.year)
+        distinct = bool(punches and first_clock_in != punches[-1].occurred_at)
+        minimum_gap = timedelta(minutes=self._config.workday.punch_pair_min_gap_minutes)
+        punch_pair_complete = distinct and punches[-1].occurred_at - first_clock_in >= minimum_gap
+        direction = ""
+        if punches and not punch_pair_complete:
+            if daily is None:
+                daily = self._valid_punches(fallback_punches(day))
+            times = {p.occurred_at for p in punches}
+            directions = {p.direction for p in daily if p.occurred_at in times}
+            direction = directions.pop() if len(directions) == 1 else "不明"
+        if direction == "下班" or (distinct and direction == "不明"):
+            first_clock_in = None
+        start_known = punch_pair_complete or direction == "上班"
+        leave_intervals = parse_leave_approval_intervals(day.approval_text, day.work_date.year) if day.approval_text else []
+        inherited = [item for item in carried_leave if item not in leave_intervals]
+        leave_intervals.extend(inherited)
         late_raw_minutes, late_leave_exempt_minutes, late_company_exempt_minutes, late_minutes = self._late_minutes(
             day,
             overtime_type,
@@ -100,9 +117,19 @@ class OvertimeRule:
                 late_minutes,
             )
 
+        if direction:
+            result = replace(
+                result, single_punch_direction=direction, short_punch_group=distinct,
+                last_clock_out=punches[-1].occurred_at if direction == "下班" else None,
+            )
+        if inherited:
+            inherited.sort(key=lambda item: (item.start, item.end, item.kind))
+            descriptions = "、".join(f"{i.kind}{i.start:%Y-%m-%d %H:%M}至{i.end:%Y-%m-%d %H:%M}" for i in inherited)
+            result = replace(result, notes=result.notes + [f"沿用本文件跨天请假：{descriptions}"])
         return self._finalize_result(
             day,
             result,
+            punches,
             leave_intervals,
             late_raw_minutes,
             late_leave_exempt_minutes,
@@ -113,6 +140,7 @@ class OvertimeRule:
         self,
         day: DailyAttendance,
         result: OvertimeResult,
+        punches: list[PunchRecord],
         leave_intervals,
         late_raw_minutes: int,
         late_leave_exempt_minutes: int,
@@ -139,7 +167,7 @@ class OvertimeRule:
             elif result.overtime_type == "休息日" and result.punch_pair_complete and result.last_clock_out:
                 window = self._company_overtime_window(day, result.first_clock_in, result.last_clock_out)
                 if window:
-                    minutes = min(result.overtime_minutes, self._apply_minimum_and_round(self._approval_interval_minutes(*window, result.overtime_type)))
+                    minutes = min(result.overtime_minutes, self._apply_minimum_and_round(self._approval_interval_minutes(*window)))
                     result = replace(
                         result, company_holiday_overtime_minutes=minutes,
                         company_holiday_overtime_start=window[0] if minutes else None,
@@ -148,41 +176,41 @@ class OvertimeRule:
         result = self._apply_approval_check(day, result)
         day_start = datetime.combine(day.work_date, time.min)
         day_end = day_start + timedelta(days=1)
-        relevant_leave_intervals = [
-            interval
-            for interval in leave_intervals
-            if interval.start < day_end and interval.end > day_start
-        ]
-        attendance_intervals = [i for i in relevant_leave_intervals if i.kind in BUSINESS_ATTENDANCE_TYPES]
-        relevant_leave_intervals = [i for i in relevant_leave_intervals if i.kind not in BUSINESS_ATTENDANCE_TYPES]
-        leave_breakdown = self._leave_breakdown(work_start, work_end, relevant_leave_intervals)
-        attendance_minutes = self._effective_leave_minutes(work_start, work_end, attendance_intervals)
+        leave_intervals_only = [i for i in leave_intervals if i.kind not in BUSINESS_ATTENDANCE_TYPES]
+        leave_breakdown = self._leave_breakdown(work_start, work_end, leave_intervals)
         leave_review_reasons: list[str] = []
-        unclassified_types = {interval.kind for interval in relevant_leave_intervals} - NON_DEDUCTIBLE_LEAVE_TYPES - DEDUCTIBLE_LEAVE_TYPES
-        if unclassified_types and leave_breakdown["work_minutes"]:
-            leave_review_reasons.append(
-                f"{'、'.join(sorted(unclassified_types))}的工资分类未确认，未归类 {leave_breakdown['unclassified_minutes']} 分钟；请 HR 确认。"
-            )
+        business_overlap = leave_breakdown["business_overlap"]
+        if business_overlap:
+            leave_review_reasons.append(f"请假与外出/出差重叠 {business_overlap} 分钟，重叠部分先计请假，请 HR 核对审批。")
+        unclassified_types = set(leave_breakdown["minutes_by_type"]) - NON_DEDUCTIBLE_LEAVE_TYPES - DEDUCTIBLE_LEAVE_TYPES
+        if unclassified_types:
+            leave_review_reasons.append(f"{'、'.join(sorted(unclassified_types))}的工资分类未确认，请 HR 确认。")
         if leave_breakdown["overlap_minutes"]:
+            counted = leave_breakdown["counted_overlap_minutes"]
+            impact = f"其中 {counted} 分钟计入有效请假，工资分类待确认" if counted else "重叠部分在每日上限外，未计入有效请假"
             leave_review_reasons.append(
                 f"不同请假类型区间重叠 {leave_breakdown['overlap_minutes']} 分钟"
-                f"（{leave_breakdown['overlap_types']}），已按已确认的工资类型优先暂列；"
-                "请 HR 确认。"
+                f"（{leave_breakdown['overlap_types']}），{impact}，请 HR 确认。"
             )
-        result = replace(
+        return replace(
             result,
+            approved_supplement_times=tuple(
+                p.occurred_at.replace(second=0, microsecond=0) for p in punches if p.result == "补卡审批通过"
+            ),
+            leave_review_reason="；".join(leave_review_reasons),
             approved_leave_minutes=overlapping_interval_minutes(
                 day_start,
                 day_end,
-                relevant_leave_intervals,
+                leave_intervals_only,
             ),
             leave_work_minutes=leave_breakdown["work_minutes"],
             leave_minutes_by_type=leave_breakdown["minutes_by_type"],
             leave_non_deductible_minutes=leave_breakdown["non_deductible_minutes"],
             leave_deductible_minutes=leave_breakdown["deductible_minutes"],
             leave_unclassified_minutes=leave_breakdown["unclassified_minutes"],
-            business_attendance_minutes=attendance_minutes,
-            approved_non_punch_minutes=self._effective_leave_minutes(work_start, work_end, leave_intervals),
+            business_attendance_minutes=leave_breakdown["business_minutes"],
+            business_leave_overlap_minutes=business_overlap,
+            approved_non_punch_minutes=leave_breakdown["work_minutes"] + leave_breakdown["business_minutes"],
             additional_punch_count=sum(bool(text) for text, _ in day.additional_punches),
             leave_overlap_minutes=leave_breakdown["overlap_minutes"],
             leave_overlap_types=leave_breakdown["overlap_types"],
@@ -191,61 +219,60 @@ class OvertimeRule:
             late_company_holiday_exempt_minutes=late_company_exempt_minutes,
             required_work_minutes=required_minutes,
         )
-        if result.leave_work_minutes and result.overtime_minutes:
-            leave_types = "、".join(sorted({interval.kind for interval in relevant_leave_intervals}))
-            leave_review_reasons.append(
-                f"当天存在{leave_types}审批，同时有 {result.overtime_minutes} 分钟实际加班；"
-                "请 HR 确认请假与加班是否可同时计薪。"
-            )
-        if leave_review_reasons:
-            return replace(result, leave_review_reason="；".join(leave_review_reasons))
-        return result
 
     def _leave_breakdown(self, day_start: datetime, day_end: datetime, intervals) -> dict:
-        """Return the daily leave breakdown in effective working minutes.
-
-        The approval interval is retained separately as a raw wall-clock union.
-        For classification, a calendar day contributes at most
-        ``workday.work_minutes`` after the fixed lunch interval is removed.  A
-        disjoint segment representation keeps overlapping leave types accurate
-        even when a long, multi-day approval is clipped to the daily limit.
-        """
+        """请假与因公出勤在同一时间线上去重，共用每日时长上限。"""
         segments = self._effective_leave_segments(day_start, day_end, intervals)
-        segments = self._limit_leave_segments(segments, self._config.workday.work_minutes)
-
+        remaining = self._config.workday.work_minutes
+        business_overlap = 0
+        business_minutes = 0
         minutes_by_type: dict[str, int] = {}
         non_paid_minutes = 0
         deductible_minutes = 0
         unclassified_minutes = 0
         overlap_minutes = 0
+        counted_overlap_minutes = 0
         overlap_types: set[str] = set()
 
         for start, end, kinds in segments:
-            minutes = minutes_between(start, end)
-            for kind in kinds:
+            available = minutes_between(start, end)
+            leave_kinds = kinds - BUSINESS_ATTENDANCE_TYPES
+            # 审批冲突按完整工作时段提示，计薪和免打卡仅使用上限内的分钟。
+            if leave_kinds and kinds & BUSINESS_ATTENDANCE_TYPES:
+                business_overlap += available
+            if len(leave_kinds) > 1:
+                overlap_minutes += available
+                overlap_types.add("/".join(sorted(leave_kinds, key=lambda kind: (kind not in NON_DEDUCTIBLE_LEAVE_TYPES, kind))))
+            minutes = min(available, remaining)
+            if not minutes:
+                continue
+            remaining -= minutes
+            if not leave_kinds:
+                business_minutes += minutes
+                continue
+            for kind in leave_kinds:
                 minutes_by_type[kind] = minutes_by_type.get(kind, 0) + minutes
 
-            non_paid_kinds = kinds & NON_DEDUCTIBLE_LEAVE_TYPES
-            paid_kinds = kinds & DEDUCTIBLE_LEAVE_TYPES
-            if non_paid_kinds:
-                # Non-deductible leave has priority for a minute covered by
-                # both buckets, so the two classification buckets reconcile.
+            if len(leave_kinds) > 1:
+                counted_overlap_minutes += minutes
+                unclassified_minutes += minutes
+            elif leave_kinds & NON_DEDUCTIBLE_LEAVE_TYPES:
                 non_paid_minutes += minutes
-            elif paid_kinds:
+            elif leave_kinds & DEDUCTIBLE_LEAVE_TYPES:
                 deductible_minutes += minutes
             else:
                 unclassified_minutes += minutes
-            if len(kinds) > 1:
-                overlap_minutes += minutes
-                overlap_types.add("/".join(sorted(kinds, key=lambda kind: (kind not in NON_DEDUCTIBLE_LEAVE_TYPES, kind))))
 
         return {
-            "work_minutes": sum(minutes_between(start, end) for start, end, _ in segments),
+            "work_minutes": non_paid_minutes + deductible_minutes + unclassified_minutes,
+            "business_minutes": business_minutes,
+            "business_overlap": business_overlap,
             "minutes_by_type": dict(sorted(minutes_by_type.items())),
             "non_deductible_minutes": non_paid_minutes,
             "deductible_minutes": deductible_minutes,
             "unclassified_minutes": unclassified_minutes,
             "overlap_minutes": overlap_minutes,
+            "counted_overlap_minutes": counted_overlap_minutes,
             "overlap_types": "、".join(sorted(overlap_types)),
         }
 
@@ -291,29 +318,6 @@ class OvertimeRule:
                 segments.append((start, end, kinds))
         return segments
 
-    @staticmethod
-    def _limit_leave_segments(segments, maximum_minutes: int):
-        """Keep the first ``maximum_minutes`` effective minutes of a day."""
-        if maximum_minutes <= 0:
-            return []
-        remaining = maximum_minutes
-        limited = []
-        for start, end, kinds in segments:
-            if remaining <= 0:
-                break
-            available = minutes_between(start, end)
-            if available <= 0:
-                continue
-            take = min(available, remaining)
-            limited.append((start, start + timedelta(minutes=take), kinds))
-            remaining -= take
-        return limited
-
-    def _effective_leave_minutes(self, day_start: datetime, day_end: datetime, intervals) -> int:
-        segments = self._effective_leave_segments(day_start, day_end, intervals)
-        limited = self._limit_leave_segments(segments, self._config.workday.work_minutes)
-        return sum(minutes_between(start, end) for start, end, _ in limited)
-
     def _calculate_workday(
         self,
         day: DailyAttendance,
@@ -332,8 +336,8 @@ class OvertimeRule:
         elif holiday and holiday.period == "下午":
             standard_end = datetime.combine(day.work_date, self._config.rest_day.fixed_lunch_start)
         else:
-            standard_end = self._standard_end(first_clock_in)
-        overtime_start = standard_end + timedelta(minutes=self._config.overtime.dinner_break_minutes)
+            standard_end = self._standard_end(day.work_date, first_clock_in)
+        overtime_start = self._workday_overtime_start(first_clock_in, standard_end)
         if holiday and holiday.period == "下午":
             overtime_start = standard_end + timedelta(minutes=self._config.rest_day.fixed_lunch_minutes)
         overtime_end = last_clock_out
@@ -373,6 +377,9 @@ class OvertimeRule:
         )
         return self._add_company_overtime(day, result)
 
+    def _workday_overtime_start(self, first_clock_in: datetime, standard_end: datetime) -> datetime:
+        return max(first_clock_in, standard_end + timedelta(minutes=self._config.overtime.dinner_break_minutes))
+
     def _add_company_overtime(self, day: DailyAttendance, result: OvertimeResult) -> OvertimeResult:
         holiday = self._config.company_holiday_on(day.work_date)
         if not holiday or holiday.period == "全天":
@@ -383,10 +390,9 @@ class OvertimeRule:
         if window is None:
             return result
         start, end = window
-        lunch = self._fixed_break_overlap(start, end, self._config.rest_day.fixed_lunch_start, self._config.rest_day.fixed_lunch_minutes)
-        dinner = self._fixed_break_overlap(start, end, self._config.rest_day.dinner_break_start, self._config.rest_day.dinner_break_minutes)
+        effective, lunch, dinner = self._rest_interval_minutes(start, end)
         raw_minutes = minutes_between(start, end)
-        company_minutes = self._apply_minimum_and_round(max(raw_minutes - lunch - dinner, 0))
+        company_minutes = self._apply_minimum_and_round(effective)
         lunch_start = datetime.combine(day.work_date, self._config.rest_day.fixed_lunch_start)
         lunch_end = lunch_start + timedelta(minutes=self._config.rest_day.fixed_lunch_minutes)
         effective_start = lunch_end if lunch_start <= start < lunch_end else start
@@ -431,23 +437,9 @@ class OvertimeRule:
         first_clock_in = punches[0].occurred_at
         last_clock_out = punches[-1].occurred_at
         overtime_type = self._overtime_type(day)
-        lunch_break_minutes = self._fixed_break_overlap(
-            first_clock_in,
-            last_clock_out,
-            self._config.rest_day.fixed_lunch_start,
-            self._config.rest_day.fixed_lunch_minutes,
-        )
-        dinner_break_minutes = self._fixed_break_overlap(
-            first_clock_in,
-            last_clock_out,
-            self._config.rest_day.dinner_break_start,
-            self._config.rest_day.dinner_break_minutes,
-        )
-
+        effective, lunch_break_minutes, dinner_break_minutes = self._rest_interval_minutes(first_clock_in, last_clock_out)
         raw_minutes = minutes_between(first_clock_in, last_clock_out)
-        overtime_minutes = self._apply_minimum_and_round(
-            raw_minutes - lunch_break_minutes - dinner_break_minutes
-        )
+        overtime_minutes = self._apply_minimum_and_round(effective)
         notes.append(f"{overtime_type}按实际首末有效打卡计算，固定午休已扣除")
 
         return OvertimeResult(
@@ -480,85 +472,136 @@ class OvertimeRule:
         )
 
     def _apply_approval_check(self, day: DailyAttendance, result: OvertimeResult) -> OvertimeResult:
-        company_only = result.overtime_type == "工作日" and bool(result.company_holiday_period)
-        if not result.punch_pair_complete or (result.overtime_type == "工作日" and not result.company_holiday_overtime_minutes):
-            return result
-        if result.overtime_type != "工作日" and not self._config.workday.count_non_workday_overtime:
+        workday = result.overtime_type == "工作日"
+        check_workday = self._config.workday.require_overtime_approval and result.workday_overtime_minutes > 0
+        company_minutes = result.company_holiday_overtime_minutes
+        if not result.overtime_minutes or (workday and not check_workday and not company_minutes):
             return result
 
         day_start = datetime.combine(day.work_date, time.min)
-        day_end = day_start + timedelta(days=1)
+        approvals = parse_overtime_approval_intervals(day.approval_text, day.work_date.year) if day.approval_text else []
         intervals = [
-            interval for interval in parse_overtime_approval_intervals(day.approval_text, day.work_date.year)
-            if interval.start < day_end and interval.end > day_start
+            interval for interval in approvals
+            if interval.start.date() <= result.last_clock_out.date() and interval.end > day_start
         ]
-        if not intervals:
-            reason = "公司放假时段有实际加班" if company_only else "非工作日有完整打卡"
-            return replace(result, approval_review_reason=f"{reason}，但未找到可解析的加班申请。")
-
-        if any(interval.start < day_start or interval.end > day_end + timedelta(days=1) for interval in intervals):
-            return replace(result, approval_review_reason="跨多日加班审批需要 HR 确认逐日分配，不直接把整段审批计入一天。")
-        merged: list[OvertimeApprovalInterval] = []
-        for interval in sorted(intervals, key=lambda item: item.start):
-            if merged and interval.start <= merged[-1].end:
-                merged[-1] = OvertimeApprovalInterval(merged[-1].start, max(merged[-1].end, interval.end))
-            else:
-                merged.append(interval)
-        windows = [(interval.start, interval.end) for interval in merged]
-        if company_only:
-            windows = [window for start, end in windows if (window := self._company_overtime_window(day, start, end)) is not None]
-        approval_minutes = sum(self._approval_interval_minutes(start, end, result.overtime_type) for start, end in windows)
-        actual_minutes = result.company_holiday_overtime_minutes if company_only else result.overtime_minutes
-        difference = abs(actual_minutes - approval_minutes)
-        if difference <= self._config.rest_day.approval_difference_tolerance_minutes:
+        if any(i.start < day_start or i.end > day_start + timedelta(days=2) for i in intervals):
+            minutes = result.overtime_minutes if not workday or check_workday else company_minutes
+            check = OvertimeApprovalCheck("跨多日加班", minutes, reason="需要 HR 确认逐日分配。")
             return replace(
-                result,
-                approval_overtime_minutes=approval_minutes,
-                approval_difference_minutes=difference,
+                result, approval_checks=(check,), pending_overtime_minutes=minutes,
+                overtime_minutes=result.overtime_minutes - minutes,
+                pending_company_holiday_minutes=company_minutes, company_holiday_overtime_minutes=0,
             )
 
+        windows = []
+        for interval in sorted(intervals, key=lambda item: item.start):
+            if windows and interval.start <= windows[-1][1]:
+                start, end = windows[-1]
+                windows[-1] = (start, max(end, interval.end))
+            else:
+                windows.append((interval.start, interval.end))
+
+        checks = []
+        pending_company = 0
+        if not workday:
+            check = self._check_segment(
+                result.overtime_type + "加班", result.overtime_minutes, result.first_clock_in,
+                result.last_clock_out, windows,
+            )
+            checks.append(check)
+            if check.reason:
+                pending_company = company_minutes
+        elif company_minutes:
+            company_windows = [
+                window for start, end in windows
+                if (window := self._company_overtime_window(day, start, end)) is not None
+            ]
+            if result.company_holiday_period == "下午":
+                lunch_end = result.standard_end + timedelta(minutes=self._config.rest_day.fixed_lunch_minutes)
+                company_windows = [(max(start, lunch_end), end) for start, end in company_windows if end > lunch_end]
+            check = self._check_segment(
+                "公司放假时段", company_minutes, result.company_holiday_overtime_start,
+                result.company_holiday_overtime_end, company_windows,
+            )
+            checks.append(check)
+            if check.reason:
+                pending_company = company_minutes
+
+        if check_workday:
+            if result.company_holiday_period == "上午":
+                # 上午申请可能延伸至午休，只有跨过下班时间的申请才涉及晚间加班。
+                windows = [(start, end) for start, end in windows if end > result.standard_end]
+            # 申请按个人弹性下班核对，实际可计加班的区间还要扣除晚餐。
+            reference = max(result.standard_end, result.first_clock_in)
+            actual_start = self._workday_overtime_start(result.first_clock_in, result.standard_end)
+            checks.append(self._check_segment(
+                "工作日加班", result.workday_overtime_minutes, actual_start, result.last_clock_out,
+                windows, reference_start=reference,
+            ))
+
+        pending = sum(check.actual_minutes for check in checks if check.reason)
         return replace(
-            result,
-            approval_overtime_minutes=approval_minutes,
-            approval_difference_minutes=difference,
-            approval_review_reason=(
-                f"{'公司放假时段' if company_only else ''}实际加班 {actual_minutes} 分钟，与审批 {approval_minutes} 分钟相差 "
-                f"{difference} 分钟，超过 {self._config.rest_day.approval_difference_tolerance_minutes} 分钟容差。"
-            ),
+            result, approval_checks=tuple(checks),
+            pending_overtime_minutes=pending, overtime_minutes=result.overtime_minutes - pending,
+            pending_company_holiday_minutes=pending_company,
+            company_holiday_overtime_minutes=company_minutes - pending_company,
         )
 
-    def _approval_interval_minutes(self, start: datetime, end: datetime, overtime_type: str) -> int:
-        minutes = minutes_between(start, end)
-        minutes -= self._fixed_break_overlap(
-            start,
-            end,
-            self._config.rest_day.fixed_lunch_start,
-            self._config.rest_day.fixed_lunch_minutes,
-        )
-        minutes -= self._fixed_break_overlap(
-            start,
-            end,
-            self._config.rest_day.dinner_break_start,
-            self._config.rest_day.dinner_break_minutes,
-        )
-        return max(minutes, 0)
+    def _check_segment(
+        self, scope: str, actual_minutes: int, actual_start: datetime, actual_end: datetime,
+        windows: list[tuple[datetime, datetime]], *, reference_start: datetime | None = None,
+    ) -> OvertimeApprovalCheck:
+        if not windows:
+            return OvertimeApprovalCheck(scope, actual_minutes, reason="未找到可解析的加班申请。")
+        duration = minutes_between if reference_start is not None else self._approval_interval_minutes
+        approval_minutes = sum(duration(start, end) for start, end in windows)
+        tolerance = self._config.rest_day.approval_difference_tolerance_minutes
+        start_error = abs((reference_start or actual_start) - windows[0][0])
+        end_error = abs(actual_end - windows[-1][1])
+        combined_error = start_error + end_error
+        reasons = []
+        if combined_error > timedelta(minutes=tolerance):
+            reasons.append(
+                f"开始误差 {start_error.total_seconds() / 60:g} 分钟，结束误差 {end_error.total_seconds() / 60:g} 分钟，"
+                f"合计 {combined_error.total_seconds() / 60:g} 分钟，超过 {tolerance} 分钟容差"
+            )
+        if not any(duration(max(start, actual_start), min(end, actual_end)) for start, end in windows):
+            reasons.append("申请与实际加班没有重合的有效时段")
+        if any(
+            duration(max(previous[1], actual_start), min(following[0], actual_end)) > 0
+            for previous, following in zip(windows, windows[1:])
+        ):
+            reasons.append("分段申请之间存在未覆盖的工作时段")
+        return OvertimeApprovalCheck(scope, actual_minutes, approval_minutes, combined_error.total_seconds() / 60, "；".join(reasons))
 
+    def _approval_interval_minutes(self, start: datetime, end: datetime) -> int:
+        return self._rest_interval_minutes(start, end)[0]
+
+    def _rest_interval_minutes(self, start: datetime, end: datetime) -> tuple[int, int, int]:
+        """先扣除实际休息区间，再分别取有效工作、午休、晚餐的整分钟。"""
+        if end <= start:
+            return 0, 0, 0
+        rest = self._config.rest_day
+        lunch = self._fixed_break_overlap(start, end, rest.fixed_lunch_start, rest.fixed_lunch_minutes)
+        dinner = self._fixed_break_overlap(start, end, rest.dinner_break_start, rest.dinner_break_minutes)
+        minute = timedelta(minutes=1)
+        return max((end - start - lunch - dinner) // minute, 0), lunch // minute, dinner // minute
+
+    @staticmethod
     def _fixed_break_overlap(
-        self,
         start: datetime,
         end: datetime,
-        break_start,
+        break_start: time,
         break_minutes: int,
-    ) -> int:
-        if break_minutes == 0 or end <= start:
-            return 0
-
-        total = 0
+    ) -> timedelta:
+        total = timedelta()
+        if break_minutes == 0:
+            return total
         current_date = start.date()
         while current_date <= end.date():
             period_start = datetime.combine(current_date, break_start)
             period_end = period_start + timedelta(minutes=break_minutes)
-            total += minutes_between(max(start, period_start), min(end, period_end))
+            total += max(min(end, period_end) - max(start, period_start), timedelta())
             current_date += timedelta(days=1)
         return total
 
@@ -571,10 +614,10 @@ class OvertimeRule:
             self._config.overtime.rounding_mode,
         )
 
-    def _standard_end(self, first_clock_in: datetime) -> datetime:
+    def _standard_end(self, work_date: date, first_clock_in: datetime) -> datetime:
         workday = self._config.workday
-        begin = datetime.combine(first_clock_in.date(), workday.flex_start_begin)
-        end = datetime.combine(first_clock_in.date(), workday.flex_start_end)
+        begin = datetime.combine(work_date, workday.flex_start_begin)
+        end = datetime.combine(work_date, workday.flex_start_end)
 
         # 弹性下班 = 有效上班起算点 + 工作时长 + 午休时长。
         if first_clock_in < begin:
@@ -643,7 +686,12 @@ class OvertimeRule:
             return start, start
         holiday = self._config.company_holiday_on(day.work_date)
         if not holiday:
-            return start, start + timedelta(days=1)
+            workday = self._config.workday
+            return (
+                datetime.combine(day.work_date, workday.flex_start_begin),
+                datetime.combine(day.work_date, workday.flex_start_end)
+                + timedelta(minutes=workday.work_minutes + workday.lunch_break_minutes),
+            )
         lunch_start = datetime.combine(day.work_date, self._config.rest_day.fixed_lunch_start)
         if holiday.period == "上午":
             try:

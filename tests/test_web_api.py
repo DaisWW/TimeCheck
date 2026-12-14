@@ -311,14 +311,18 @@ class WebSettingsTest(unittest.TestCase):
 
     def test_rule_save_preserves_latest_holidays_and_reopens(self):
         form = self.ok(self.api.get_settings("rules"))
-        self.assertEqual(len(form["fields"]), 22)
+        self.assertEqual(len(form["fields"]), 24)
+        self.assertEqual(form["values"]["workday.punch_pair_min_gap_minutes"], "30")
+        self.assertEqual(form["values"]["workday.require_overtime_approval"], "否")
         changed = replace(AppConfig(), company_holidays=(CompanyHoliday(date(2026, 10, 19), "上午", "活动"),))
         changed.save(self.path)
         form["values"]["overtime.dinner_break_minutes"] = "0"
+        form["values"]["workday.require_overtime_approval"] = "是"
         self.ok(self.api.save_settings("rules", form["values"], form["revision"]))
         saved = AppConfig.load(self.path)
         self.assertEqual(saved.company_holidays, changed.company_holidays)
         self.assertEqual(saved.overtime.dinner_break_minutes, 0)
+        self.assertTrue(saved.workday.require_overtime_approval)
         self.assertEqual(self.ok(WebApi(self.base).get_settings("rules"))["values"], form["values"])
 
     def test_invalid_rules_missing_extra_wrong_types_and_permissions_keep_original(self):

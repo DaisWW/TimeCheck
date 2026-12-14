@@ -27,6 +27,8 @@ class WorkdayConfig:
     late_grace_minutes_per_month: int = 30
     count_non_workday_overtime: bool = True
     rest_shift_keywords: tuple[str, ...] = ("休息",)
+    punch_pair_min_gap_minutes: int = 30
+    require_overtime_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,8 @@ class AppConfig:
             raise _ConfigValidationError("workday.late_grace_occurrences_per_month 必须大于 0", "workday.late_grace_occurrences_per_month")
         if self.workday.late_grace_minutes_per_month < 0:
             raise _ConfigValidationError("workday.late_grace_minutes_per_month 不能小于 0", "workday.late_grace_minutes_per_month")
+        if self.workday.punch_pair_min_gap_minutes < 0:
+            raise _ConfigValidationError("workday.punch_pair_min_gap_minutes 不能小于 0", "workday.punch_pair_min_gap_minutes")
         if self.overtime.dinner_break_minutes < 0:
             raise _ConfigValidationError("overtime.dinner_break_minutes 不能小于 0", "overtime.dinner_break_minutes")
         if self.overtime.min_overtime_minutes < 0:
@@ -182,6 +186,8 @@ RULE_FIELDS = (
     ('workday', 'lunch_break_minutes', '工作日', '午休分钟', '用于推算标准下班时间；请假和迟到扣除时段见非工作日的固定午休设置'),
     ('workday', 'late_grace_occurrences_per_month', '工作日', '每月迟到宽限次数', '每人每月可宽限的迟到次数；次数或分钟额度先用完即停止宽限'),
     ('workday', 'late_grace_minutes_per_month', '工作日', '每月迟到宽限分钟', '每人每月累计可宽限的迟到分钟；填0表示无迟到宽限'),
+    ('workday', 'punch_pair_min_gap_minutes', '工作日', '上下班最小间隔分钟', '所有日期通用。间隔不足时，上班取最早、下班取最晚，方向不明报异常并提示补卡'),
+    ('workday', 'require_overtime_approval', '工作日', '工作日加班需要审批', '选是时按个人当天弹性下班时间核对申请。休息日、节假日和公司放假时段仍需审批'),
     ('workday', 'count_non_workday_overtime', '工作日', '统计非工作日加班', '控制是否计算休息日和法定节假日加班'),
     ('workday', 'rest_shift_keywords', '工作日', '休息班次关键字', '班次包含这些字样即视为休息；多个关键字用分号分隔；留空表示无'),
     ('overtime', 'dinner_break_minutes', '加班', '工作日晚餐扣除分钟', '标准下班后再经过这些分钟才开始算加班；填0表示不扣'),
@@ -191,7 +197,7 @@ RULE_FIELDS = (
     ('overtime', 'invalid_punch_prefixes', '加班', '无效打卡前缀', '打卡结果以这些字样开头时排除该卡；多个前缀用分号分隔；留空表示无'),
     ('rest_day', 'fixed_lunch_start', '非工作日', '固定午休开始时间', '固定午休起点；也用于工作日请假和迟到抵扣；格式为12:00'),
     ('rest_day', 'fixed_lunch_minutes', '非工作日', '固定午休分钟', '从固定午休起点持续的分钟数；也用于工作日请假和迟到抵扣'),
-    ('rest_day', 'approval_difference_tolerance_minutes', '非工作日', '审批差异容差分钟', '审批与实际加班相差超过此值时交HR审核；只填非负整数'),
+    ('rest_day', 'approval_difference_tolerance_minutes', '加班', '审批起止误差合计容差分钟', '适用于所有需要审批的加班。开始和结束时间的绝对误差相加，超过容差时报告异常，相关加班不计入'),
     ('rest_day', 'holiday_dates', '非工作日', '法定节假日日期', '仅填写法定节假日；例如2026-10-01;2026-10-02；留空表示未配置；调休工作日以班次为准'),
     ('rest_day', 'dinner_break_start', '非工作日', '晚餐开始时间', '非工作日晚餐扣除时段的起点；格式为18:30'),
     ('rest_day', 'dinner_break_minutes', '非工作日', '晚餐扣除分钟', '填0表示不扣非工作日晚餐；需要扣半小时则填30'),

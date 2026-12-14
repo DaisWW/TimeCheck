@@ -5,9 +5,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from .approval import approval_parse_issues
+from .approval import BUSINESS_ATTENDANCE_TYPES, approval_parse_issues, parse_leave_approval_intervals
 from .config import AppConfig
-from .excel_reader import DingTalkWorkbookReader, fallback_punches, person_key
+from .excel_reader import DingTalkWorkbookReader, person_key
 from .models import AttendanceData, InputIssue, OvertimeResult
 from .rules import OvertimeRule
 
@@ -25,13 +25,24 @@ class AttendanceAnalyzer:
             self._stage("read", "正在读取和校验考勤文件")
         data = self._reader.read(input_path)
         results: list[OvertimeResult] = []
+        multiday = defaultdict(set)
+        for day in data.daily_records:
+            if day.approval_text:
+                for item in parse_leave_approval_intervals(day.approval_text, day.work_date.year):
+                    if item.kind not in BUSINESS_ATTENDANCE_TYPES and item.start.date() < item.end.date():
+                        multiday[person_key(day.user_id, day.employee_name)].add(item)
 
         if self._stage:
             self._stage("calculate", f"正在计算 {len(data.daily_records)} 条考勤记录")
         for index, day in enumerate(data.daily_records, 1):
             key = (person_key(day.user_id, day.employee_name), day.work_date)
             punches = data.raw_punches.get(key, [])
-            results.append(self._overtime_rule.calculate(day, punches))
+            carried = tuple(
+                item for item in multiday.get(key[0], ())
+                if item.start.date() < day.work_date <= item.end.date()
+                and (item.end.date() != day.work_date or item.end.hour or item.end.minute)
+            )
+            results.append(self._overtime_rule.calculate(day, punches, carried_leave=carried))
             if self._stage and index % 100 == 0:
                 self._stage("calculate", f"已计算 {index} / {len(data.daily_records)} 条考勤记录")
 
@@ -62,13 +73,7 @@ class AttendanceAnalyzer:
             if (issue.source_sheet == self._config.sheets.daily_sheet
                 and issue.field_name == "关联的审批单" and issue.issue_type == "业务待确认"):
                 supplements = approval_parse_issues(day.approval_text, day.work_date.year)
-                punches = fallback_punches(day) if results[index].used_daily_fallback else data.raw_punches.get(key, [])
-                approved_times = {
-                    punch.occurred_at.replace(second=0, microsecond=0)
-                    for punch in punches
-                    if punch.result == "补卡审批通过"
-                    and not any(punch.result.startswith(prefix) for prefix in self._config.overtime.invalid_punch_prefixes)
-                }
+                approved_times = results[index].approved_supplement_times
                 resolved = [
                     item for item in supplements
                     if not item.blocks_summary and item.start == item.end and item.start in approved_times
@@ -100,7 +105,7 @@ class AttendanceAnalyzer:
     def _allocate_monthly_late_grace(self, results: list[OvertimeResult]) -> list[OvertimeResult]:
         grouped: dict[tuple[str, int, int], list[int]] = defaultdict(list)
         for index, result in enumerate(results):
-            employee_key = result.user_id.strip() or result.employee_name.strip()
+            employee_key = person_key(result.user_id, result.employee_name)
             grouped[(employee_key, result.work_date.year, result.work_date.month)].append(index)
 
         allocated = list(results)

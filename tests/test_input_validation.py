@@ -197,6 +197,112 @@ class InputIssueResolutionTest(unittest.TestCase):
             finally:
                 workbook.close()
 
+    def test_empty_shift_skips_empty_day_but_rejects_raw_punches(self):
+        for has_raw in (False, True):
+            workbook = valid_workbook()
+            for column in "DEFGH":
+                workbook["每日统计"][column + "5"] = None
+            if has_raw:
+                with self.assertRaisesRegex(WorkbookInputError, "原始记录有打卡"):
+                    self.analyze(workbook)
+            else:
+                workbook["原始记录"].delete_rows(4, 2)
+                results, issues = self.analyze(workbook)
+                self.assertEqual(issues, [])
+                self.assertEqual(results[0].overtime_type, "未排班")
+                self.assertEqual(results[0].required_work_minutes, 0)
+
+    def test_missing_status_with_a_timestamp_warns_without_losing_punches(self):
+        workbook = valid_workbook()
+        workbook["每日统计"]["F5"] = "未打卡"
+        workbook["原始记录"]["E5"] = "缺卡"
+        results, issues = self.analyze(workbook)
+        self.assertEqual(results[0].overtime_minutes, 60)
+        self.assertEqual([issue.issue_type for issue in issues], ["打卡状态警告"] * 2)
+        self.assertFalse(any(issue.blocks_summary for issue in issues))
+
+    def test_leave_status_uses_real_time_and_classifies_by_approval(self):
+        for kind in ("事假", "外出", "出差"):
+            with self.subTest(kind=kind):
+                workbook = valid_workbook()
+                daily, raw = workbook["每日统计"], workbook["原始记录"]
+                daily["E5"], daily["F5"], daily["G5"] = "13:38", "请假", "19:10"
+                daily["I5"] = f"{kind}08-03 09:00到08-03 12:00"
+                raw["D4"], raw["E4"], raw["D5"] = "2026-08-03 13:38", "请假", "2026-08-03 19:10"
+                results, issues = self.analyze(workbook)
+                self.assertEqual(issues, [])
+                result = results[0]
+                self.assertTrue(result.punch_pair_complete)
+                self.assertEqual(result.late_minutes, 8)
+                self.assertEqual(result.leave_deductible_minutes, 180 if kind == "事假" else 0)
+                self.assertEqual(result.business_attendance_minutes, 0 if kind == "事假" else 180)
+
+    def test_reexport_reallocates_grace_after_pending_punch_is_corrected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            analyzer = AttendanceAnalyzer(AppConfig())
+            path = Path(directory) / "attendance.xlsx"
+            workbook = valid_workbook()
+            daily = workbook["每日统计"]
+            workbook["原始记录"].delete_rows(4, 2)
+            daily["E5"], daily["G5"] = "10:35", None
+            daily.append(["Alice", "u1", "26-08-04", "A 09:30-18:30", "10:10", "迟到", "19:00", "正常", ""])
+            workbook.save(path)
+            first, second = analyzer.analyze_overtime(path)
+            self.assertFalse(first.punch_pair_complete)
+            self.assertEqual((first.late_grace_minutes, first.late_chargeable_minutes), (30, 5))
+            self.assertEqual((second.late_occurrence_number, second.late_chargeable_minutes), (2, 10))
+            daily["E5"], daily["G5"] = "09:35", "19:00"
+            workbook.save(path)
+            workbook.close()
+            first, second = analyzer.analyze_overtime(path)
+            self.assertTrue(first.punch_pair_complete)
+            self.assertEqual(first.late_minutes, 0)
+            self.assertEqual((second.late_occurrence_number, second.late_grace_minutes, second.late_chargeable_minutes), (1, 10, 0))
+
+    def test_multiday_leave_carries_across_existing_rows_for_same_employee_once(self):
+        workbook = valid_workbook()
+        daily = workbook["每日统计"]
+        approval = "年假08-03 13:30到08-06 12:00"
+        daily["I5"] = approval
+        for day, shift, text in (("04", "休息", ""), ("05", "A 09:30-18:30", approval), ("06", "A 09:30-18:30", "")):
+            daily.append(["Alice", "u1", "26-08-" + day, shift, "", "", "", "", text])
+        daily.append(["Bob", "u2", "26-08-06", "A 09:30-18:30", "", "", "", "", ""])
+        results, issues = self.analyze(workbook)
+        self.assertEqual(issues, [])
+        self.assertEqual([r.leave_work_minutes for r in results], [330, 0, 450, 180, 0])
+        self.assertIn("跨天请假", "".join(results[3].notes))
+
+    def test_raw_card_priority_and_single_raw_card_combines_with_daily(self):
+        for count in (1, 2):
+            workbook = valid_workbook()
+            workbook["每日统计"]["E5"] = None
+            workbook["每日统计"]["G5"] = "18:30"
+            if count == 1:
+                workbook["原始记录"].delete_rows(5)
+            results, issues = self.analyze(workbook)
+            self.assertEqual(issues, [])
+            self.assertTrue(results[0].punch_pair_complete)
+            self.assertEqual(results[0].used_daily_fallback, count == 1)
+            self.assertEqual(results[0].overtime_minutes, 0 if count == 1 else 60)
+
+    def test_both_next_day_punches_match_actual_approval_on_attendance_date(self):
+        for fallback in (True, False):
+            with self.subTest(fallback=fallback):
+                workbook = valid_workbook()
+                daily, raw = workbook["每日统计"], workbook["原始记录"]
+                daily["D5"], daily["I5"] = "休息", "加班08-04 00:30到08-04 02:00"
+                if fallback:
+                    daily["E5"], daily["G5"] = "次日 00:30", "次日 02:00"
+                    raw.delete_rows(4, 2)
+                else:
+                    daily["E5"], daily["G5"] = None, None
+                    raw["D4"], raw["D5"] = "2026-08-04 00:30", "2026-08-04 02:00"
+                results, issues = self.analyze(workbook)
+                self.assertEqual(issues, [])
+                self.assertEqual(results[0].work_date, date(2026, 8, 3))
+                self.assertEqual(results[0].overtime_minutes, 90)
+                self.assertFalse(results[0].approval_review_reason)
+
     def test_updated_old_punches_are_audited_without_pending_status(self):
         workbook = valid_workbook()
         raw = workbook["原始记录"]
@@ -291,6 +397,17 @@ class InputIssueResolutionTest(unittest.TestCase):
                 results, issues = self.analyze(workbook)
                 self.assertEqual(results[0].used_daily_fallback, use_fallback)
                 self.assertEqual(len(issues), 0 if use_fallback else 1)
+
+    def test_fallback_for_one_card_does_not_override_the_other_raw_result(self):
+        workbook = valid_workbook()
+        workbook["原始记录"].delete_rows(5)
+        workbook["每日统计"]["F5"] = "补卡审批通过"
+        workbook["每日统计"]["I5"] = "补卡申请08-03 09:30到08-03 09:30"
+        results, issues = self.analyze(workbook)
+        self.assertTrue(results[0].used_daily_fallback)
+        self.assertEqual(results[0].overtime_minutes, 60)
+        self.assertEqual(len(issues), 1)
+        self.assertIn("未匹配", issues[0].message)
 
     def test_partial_supplement_matches_keep_the_unmatched_request(self):
         workbook = valid_workbook()

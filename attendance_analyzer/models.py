@@ -11,6 +11,7 @@ class PunchRecord:
     occurred_at: datetime
     result: str
     source_row: int
+    direction: str = ""
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,15 @@ class AttendanceData:
 
 
 @dataclass(frozen=True)
+class OvertimeApprovalCheck:
+    scope: str
+    actual_minutes: int
+    approval_minutes: int | None = None
+    time_error_minutes: float | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class OvertimeResult:
     employee_name: str
     user_id: str
@@ -75,11 +85,12 @@ class OvertimeResult:
     valid_raw_punch_count: int = 0
     used_daily_fallback: bool = False
     punch_pair_complete: bool = False
+    single_punch_direction: str = ""
+    short_punch_group: bool = False
+    approved_supplement_times: tuple[datetime, ...] = ()
     overtime_type: str = "工作日"
     lunch_break_minutes: int = 0
-    approval_overtime_minutes: int | None = None
-    approval_difference_minutes: int | None = None
-    approval_review_reason: str = ""
+    approval_checks: tuple[OvertimeApprovalCheck, ...] = ()
     approved_leave_minutes: int = 0
     late_raw_minutes: int = 0
     late_leave_exempt_minutes: int = 0
@@ -97,6 +108,7 @@ class OvertimeResult:
     leave_deductible_minutes: int = 0
     leave_unclassified_minutes: int = 0
     business_attendance_minutes: int = 0
+    business_leave_overlap_minutes: int = 0
     approved_non_punch_minutes: int = 0
     leave_overlap_minutes: int = 0
     leave_overlap_types: str = ""
@@ -107,8 +119,31 @@ class OvertimeResult:
     company_holiday_overtime_end: datetime | None = None
     late_company_holiday_exempt_minutes: int = 0
     required_work_minutes: int | None = None
+    pending_overtime_minutes: int = 0
+    pending_company_holiday_minutes: int = 0
     source_row: int = 0
     notes: list[str] = field(default_factory=list)
+
+    @property
+    def approval_overtime_minutes(self) -> int | None:
+        minutes = [c.approval_minutes for c in self.approval_checks if c.approval_minutes is not None]
+        return sum(minutes) if minutes else None
+
+    @property
+    def approval_difference_minutes(self) -> int | None:
+        differences = [
+            abs(c.actual_minutes - c.approval_minutes)
+            for c in self.approval_checks if c.approval_minutes is not None
+        ]
+        return sum(differences) if differences else None
+
+    @property
+    def approval_review_reason(self) -> str:
+        return "；".join(f"{c.scope}，{c.reason}" for c in self.approval_checks if c.reason)
+
+    @property
+    def actual_overtime_minutes(self) -> int:
+        return self.overtime_minutes + self.pending_overtime_minutes
 
     @property
     def overtime_hours(self) -> float:

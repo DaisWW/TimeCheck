@@ -183,8 +183,30 @@ class CompanyHolidayRuleTest(unittest.TestCase):
         for approval in ("", "加班10-19 19:00到10-19 22:00"):
             with self.subTest(approval=approval):
                 _, result = calculate("上午", "09:30", "22:00", approval)
-                self.assertEqual(result.overtime_minutes, 330)
+                self.assertEqual(result.actual_overtime_minutes, 330)
+                self.assertEqual(result.pending_overtime_minutes, 150)
+                self.assertEqual(result.workday_overtime_minutes, 180)
+                self.assertEqual(result.rest_day_overtime_minutes, 0)
+                self.assertEqual(result.overtime_minutes, 180)
                 self.assertTrue(result.approval_review_reason)
+
+    def test_morning_holiday_and_workday_approvals_are_independent_when_both_required(self):
+        morning = "加班10-19 09:30到10-19 12:00"
+        evening = "加班10-19 19:00到10-19 22:00"
+        for approval, company, work, pending in (
+            (morning, 150, 0, 180),
+            (evening, 0, 180, 150),
+            (morning + "，" + evening, 150, 180, 0),
+            ("加班10-19 09:30到10-19 12:10，" + evening, 150, 180, 0),
+            ("", 0, 0, 330),
+        ):
+            with self.subTest(approval=approval):
+                _, result = calculate("上午", "09:30", "22:00", approval, workday=WorkdayConfig(require_overtime_approval=True))
+                self.assertEqual(result.actual_overtime_minutes, 330)
+                self.assertEqual(result.company_holiday_overtime_minutes, company)
+                self.assertEqual(result.workday_overtime_minutes, work)
+                self.assertEqual(result.pending_company_holiday_minutes, 150 - company)
+                self.assertEqual(result.pending_overtime_minutes, pending)
 
     def test_afternoon_holiday_counts_5_hours_and_continues_into_evening_once(self):
         for end, expected in (("18:30", 300), ("22:00", 510)):
@@ -198,6 +220,11 @@ class CompanyHolidayRuleTest(unittest.TestCase):
                 self.assertEqual(result.overtime_minutes, expected)
                 self.assertEqual(result.dinner_break_minutes, 0)
                 self.assertEqual(result.approval_difference_minutes, 0)
+
+    def test_afternoon_holiday_excludes_partial_lunch_before_counting_whole_minutes(self):
+        _, result = calculate("下午", "12:00:01", "13:30:59")
+        self.assertEqual(result.actual_overtime_minutes, 0)
+        self.assertFalse(result.approval_checks)
 
     def test_afternoon_holiday_can_leave_at_noon_without_overtime_or_approval(self):
         _, result = calculate("下午", "09:30", "12:00")
@@ -274,14 +301,17 @@ class CompanyHolidayRuleTest(unittest.TestCase):
     def test_statutory_holiday_and_existing_rest_shift_keep_whole_day_rules(self):
         _, result = calculate("下午", "09:30", "18:30", rest_day=RestDayConfig(holiday_dates=(DAY,)))
         self.assertEqual(result.overtime_type, "节假日")
-        self.assertEqual(result.overtime_minutes, 450)
+        self.assertEqual(result.pending_overtime_minutes, 450)
+        self.assertEqual(result.overtime_minutes, 0)
         config = calendar_config("上午")
         day = DailyAttendance("Alice", "u1", DAY, "休息")
         punches = [PunchRecord("Alice", "u1", datetime.combine(DAY, value), "正常", 1) for value in (time(9, 30), time(18, 30))]
         result = OvertimeRule(config).calculate(day, punches)
         self.assertEqual(result.overtime_type, "休息日")
-        self.assertEqual(result.overtime_minutes, 450)
-        self.assertEqual(result.company_holiday_overtime_minutes, 150)
+        self.assertEqual(result.pending_overtime_minutes, 450)
+        self.assertEqual(result.pending_company_holiday_minutes, 150)
+        self.assertEqual(result.company_holiday_overtime_minutes, 0)
+        self.assertEqual(result.overtime_minutes, 0)
 
     def test_non_workday_switch_only_disables_company_part(self):
         workday = WorkdayConfig(count_non_workday_overtime=False)
@@ -295,7 +325,8 @@ class CompanyHolidayRuleTest(unittest.TestCase):
 
     def test_non_workday_dinner_setting_applies_to_afternoon_holiday(self):
         _, result = calculate("下午", "09:30", "22:00", rest_day=RestDayConfig(dinner_break_minutes=30))
-        self.assertEqual(result.overtime_minutes, 480)
+        self.assertEqual(result.pending_overtime_minutes, 480)
+        self.assertEqual(result.overtime_minutes, 0)
         self.assertEqual(result.dinner_break_minutes, 30)
 
 

@@ -10,6 +10,8 @@
     "lunch_break_minutes": 90,
     "late_grace_occurrences_per_month": 3,
     "late_grace_minutes_per_month": 30,
+    "punch_pair_min_gap_minutes": 30,
+    "require_overtime_approval": false,
     "count_non_workday_overtime": true,
     "rest_shift_keywords": [
       "休息"

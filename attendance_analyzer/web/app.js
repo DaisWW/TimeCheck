@@ -638,6 +638,7 @@ function fieldInput(key, value) {
   let control;
   if (
     key.endsWith("count_non_workday_overtime") ||
+    key.endsWith("require_overtime_approval") ||
     key.endsWith("rounding_mode")
   ) {
     control = make("select");

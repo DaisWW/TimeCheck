@@ -65,6 +65,8 @@ class ConfigTest(unittest.TestCase):
             ("workday", "work_minutes", 0, "大于 0"),
             ("workday", "lunch_break_minutes", -1, "不能小于 0"),
             ("workday", "count_non_workday_overtime", "false", "类型"),
+            ("workday", "require_overtime_approval", "否", "类型"),
+            ("workday", "punch_pair_min_gap_minutes", -1, "不能小于 0"),
             ("workday", "flex_start_begin", "25:00", "时间"),
             ("workday", "flex_start_begin", "10:01", "早于"),
             ("workday", "rest_shift_keywords", [""], "非空"),
