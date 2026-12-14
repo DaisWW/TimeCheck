@@ -6,7 +6,7 @@ from openpyxl import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 from attendance_analyzer.config import AppConfig
-from attendance_analyzer.excel_reader import DingTalkWorkbookReader
+from attendance_analyzer.excel_reader import DingTalkWorkbookReader, _sheet_rows
 
 
 class DingTalkWorkbookReaderTest(unittest.TestCase):
@@ -40,11 +40,14 @@ class DingTalkWorkbookReaderTest(unittest.TestCase):
 
                 reader = DingTalkWorkbookReader(AppConfig())
                 with patch.object(Worksheet, "max_column", property(max_column)):
+                    issues = []
+                    rows = _sheet_rows(sheet, issues, daily=daily)
                     if daily:
-                        self.assertEqual(len(reader._read_daily_records(sheet)), row_count)
+                        self.assertEqual(len(reader._read_daily_records(rows, issues)), row_count)
                     else:
-                        punches = reader._read_raw_punches(sheet)
+                        punches = reader._read_raw_punches(rows, issues)
                         self.assertEqual(len(punches[("u1", date(2026, 8, 3))]), row_count)
+                self.assertEqual(issues, [])
                 scan_counts.append(len(scans))
                 workbook.close()
             with self.subTest(daily=daily):
@@ -59,7 +62,10 @@ class DingTalkWorkbookReaderTest(unittest.TestCase):
         sheet.append(["Alice", "u1", "26-05-06 星期三", "2026-05-06 10:08", "正常"])
         sheet.append(["Alice", "u1", "26-05-06 星期三", "2026-05-07 01:24", "正常"])
 
-        punches = DingTalkWorkbookReader(AppConfig())._read_raw_punches(sheet)
+        issues = []
+        rows = _sheet_rows(sheet, issues, daily=False)
+        punches = DingTalkWorkbookReader(AppConfig())._read_raw_punches(rows, issues)
+        self.assertEqual(issues, [])
 
         self.assertEqual(
             [punch.occurred_at.isoformat(sep=" ") for punch in punches[("u1", date(2026, 5, 6))]],
@@ -76,7 +82,8 @@ class DingTalkWorkbookReaderTest(unittest.TestCase):
         sheet.append(["Alice", "u1", "2026-02-30", "2026-03-01 10:08", "正常"])
 
         issues = []
-        punches = DingTalkWorkbookReader(AppConfig())._read_raw_punches(sheet, issues)
+        rows = _sheet_rows(sheet, issues, daily=False)
+        punches = DingTalkWorkbookReader(AppConfig())._read_raw_punches(rows, issues)
 
         self.assertEqual(punches, {})
         self.assertEqual(len(issues), 1)
@@ -107,7 +114,8 @@ class DingTalkWorkbookReaderTest(unittest.TestCase):
         sheet.append(["Alice", "u1", "2026-07-01", "A 09:30-18:30", "25:00", "", "19:00", "", ""])
 
         issues = []
-        records = DingTalkWorkbookReader(AppConfig())._read_daily_records(sheet, issues)
+        rows = _sheet_rows(sheet, issues, daily=True)
+        records = DingTalkWorkbookReader(AppConfig())._read_daily_records(rows, issues)
 
         self.assertEqual(len(records), 1)
         self.assertEqual(len(issues), 1)

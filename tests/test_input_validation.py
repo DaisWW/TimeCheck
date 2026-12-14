@@ -125,6 +125,52 @@ class InputValidationTest(unittest.TestCase):
                 with self.assertRaisesRegex(WorkbookInputError, "表头"):
                     self.read(workbook)
 
+    def test_both_header_errors_are_reported_before_row_validation(self):
+        workbook = valid_workbook()
+        workbook["每日统计"]["D3"] = None
+        workbook["原始记录"]["E3"] = None
+        workbook["每日统计"]["E5"] = "错误时间"
+        with self.assertRaises(WorkbookInputError) as raised:
+            self.read(workbook)
+        self.assertEqual(
+            [(i.source_sheet, i.field_name) for i in raised.exception.issues],
+            [("每日统计", "班次"), ("原始记录", "打卡结果")],
+        )
+
+    def test_unmapped_cells_still_distinguish_missing_names_from_blank_rows(self):
+        workbook = valid_workbook()
+        workbook["每日统计"]["K7"] = "备注"
+        workbook["原始记录"]["G8"] = "备注"
+        with self.assertRaises(WorkbookInputError) as raised:
+            self.read(workbook)
+        self.assertEqual(
+            [(i.source_sheet, i.source_row, i.field_name) for i in raised.exception.issues],
+            [("每日统计", 7, "姓名"), ("原始记录", 8, "姓名")],
+        )
+
+    def test_optional_end_card_without_result_column_preserves_direction(self):
+        workbook = valid_workbook()
+        sheet = workbook["每日统计"]
+        sheet["J3"], sheet["J5"] = "下班2打卡时间", "21:30"
+        day = self.read(workbook).daily_records[0]
+        self.assertEqual(day.additional_punches[:2], (("", ""), ("21:30", "")))
+
+    def test_optional_punch_uses_leaf_header_and_existing_column_priority(self):
+        workbook = valid_workbook()
+        sheet = workbook["每日统计"]
+        sheet["J3"], sheet["J4"], sheet["J5"] = "上班2打卡时间", "说明", "备注"
+        sheet["K3"], sheet["K4"], sheet["K5"] = "下班2", "下班2打卡时间", "21:30"
+        sheet["L3"], sheet["L4"], sheet["L5"] = "其他", "下班2打卡时间", "22:00"
+        day = self.read(workbook).daily_records[0]
+        self.assertEqual(day.additional_punches[:2], (("", ""), ("21:30", "")))
+
+    def test_required_field_only_in_group_heading_reports_the_missing_column(self):
+        workbook = valid_workbook()
+        workbook["每日统计"]["E4"] = "说明"
+        with self.assertRaises(WorkbookInputError) as raised:
+            self.read(workbook)
+        self.assertEqual([i.field_name for i in raised.exception.issues], ["上班1打卡时间"])
+
     def test_missing_names_are_reported_in_both_sheets(self):
         workbook = valid_workbook()
         workbook["每日统计"]["A5"] = None
@@ -133,6 +179,17 @@ class InputValidationTest(unittest.TestCase):
             self.read(workbook)
         for fragment in ("每日统计 第 5 行 [姓名]", "原始记录 第 4 行 [姓名]", "缺少姓名"):
             self.assertIn(fragment, str(raised.exception))
+
+    def test_repeated_days_always_reference_the_first_source_row(self):
+        workbook = valid_workbook()
+        daily = workbook["每日统计"]
+        for _ in range(2):
+            daily.append([cell.value for cell in daily[5]])
+        with self.assertRaises(WorkbookInputError) as raised:
+            self.read(workbook)
+        self.assertEqual([issue.source_row for issue in raised.exception.issues], [6, 7])
+        for issue in raised.exception.issues:
+            self.assertIn("首条在第 5 行", issue.message)
 
     def test_duplicate_day_and_orphan_raw_record_are_errors(self):
         workbook = valid_workbook()
