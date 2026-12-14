@@ -173,6 +173,7 @@ def _analyze_file(
     print(f"已分析记录数：{len(results)}")
     print(f"加班天数：{overtime_days}")
     print(f"加班小时：{round(overtime_minutes / 60, 2)}")
+    print(f"待审核加班分钟（未计入）：{sum(item.pending_overtime_minutes for item in results)}")
     print(f"迟到分钟：{late_minutes}")
     print(f"扣款迟到分钟：{late_chargeable_minutes}")
     print(f"待人工确认输入：{len(analyzer.last_input_issues)} 条")

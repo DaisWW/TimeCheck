@@ -331,12 +331,27 @@ class CompanyHolidayRuleTest(unittest.TestCase):
 
 
 class CompanyHolidayReportTest(unittest.TestCase):
+    def test_pending_morning_does_not_hide_credited_evening(self):
+        config, result = calculate("上午", "09:30", "22:00")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.xlsx"
+            OvertimeReportWriter(config).write(path, [result])
+            workbook = load_workbook(path, data_only=True)
+            try:
+                for name in ("Alice", "加班明细"):
+                    detail = dict(zip(*workbook[name].values))
+                    self.assertEqual(detail["计入加班分钟"], 180)
+                    self.assertIn("部分加班待审核", detail["统计状态"])
+                self.assertEqual(dict(zip(*workbook["待审核清单"].values))["待审核加班分钟"], 150)
+            finally:
+                workbook.close()
+
     def test_full_holiday_additional_daily_cards_are_not_marked_exempt(self):
         config = calendar_config("全天")
         for punches, approval, expected_status in (
             ((("09:30", "正常"), ("18:30", "正常")), "加班10-19 09:30到10-19 18:30", "有效"),
-            ((("09:30", "正常"),), "", "待补卡，不计入"),
-            ((("09:30", "打卡无效"),), "", "待补卡，不计入"),
+            ((("09:30", "正常"),), "", "待补卡，加班未计入"),
+            ((("09:30", "打卡无效"),), "", "待补卡，加班未计入"),
         ):
             with self.subTest(punches=punches), tempfile.TemporaryDirectory() as directory:
                 day = DailyAttendance(

@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,7 +6,8 @@ import unittest
 from openpyxl import Workbook, load_workbook
 
 from attendance_analyzer.config import AppConfig, RestDayConfig
-from attendance_analyzer.models import InputIssue, OvertimeResult
+from attendance_analyzer.models import DailyAttendance, InputIssue, OvertimeResult, PunchRecord
+from attendance_analyzer.rules import OvertimeRule
 from attendance_analyzer.report_writer import (
     OvertimeReportWriter, RED_FILL, RED_FONT, _finish_sheet, _mark_row,
     _style_header, _supplement_punch_issue,
@@ -92,9 +93,32 @@ class OvertimeReportWriterTest(unittest.TestCase):
             overview = {cell.value: workbook["总览"].cell(2, cell.column).value for cell in workbook["总览"][1]}
             self.assertEqual(overview["外出/出差出勤时间（分钟）"], 150)
             self.assertEqual(overview["工资分类待确认请假（分钟）"], 60)
+            headers = [cell.value for cell in workbook["总览"][1]]
+            self.assertEqual(workbook["总览"].cell(2, headers.index("人工确认状态") + 1).value, "待处理")
+            self.assertIn("待审核", overview["统计状态"])
             daily = workbook["每日汇总"]
             self.assertIn("待审核", daily["B2"].value)
+            employee = dict(zip(*workbook["Alice"].values))
+            self.assertIsNone(employee["审批核对状态"])
+            self.assertIn("待审核", employee["统计状态"])
             workbook.close()
+
+    def test_missing_user_id_does_not_attach_warning_to_another_employee(self):
+        day = date(2026, 8, 3)
+        results = [_result(day, user_id=value, punch_pair_complete=True) for value in ("", "u1")]
+        issue = InputIssue("每日统计", 5, "Alice", "", day, "上班1打卡结果",
+                           "缺卡", "有时间", "保留时间", "核对", blocks_summary=False)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.xlsx"
+            OvertimeReportWriter(AppConfig()).write(path, results, [issue])
+            workbook = load_workbook(path, data_only=True)
+            try:
+                header, *rows = workbook["总览"].values
+                self.assertEqual([row[header.index("人工确认条数")] for row in rows], [1, 0])
+                for sheet, count in zip(workbook.worksheets[1:3], (1, 0)):
+                    self.assertEqual(dict(zip(*sheet.values))["人工确认条数"], count)
+            finally:
+                workbook.close()
 
     def test_sick_leave_does_not_create_missing_punch_notification(self):
         result = OvertimeResult(
@@ -120,22 +144,14 @@ class OvertimeReportWriterTest(unittest.TestCase):
 
         self.assertIsNone(_supplement_punch_issue(result, AppConfig()))
 
-    def test_missing_punch_creates_notification_and_invalidates_employee_summary(self):
-        result = OvertimeResult(
-            employee_name="Alice",
-            user_id="u1",
-            work_date=date(2026, 5, 6),
-            shift="A 09:30-18:30",
-            first_clock_in=None,
-            last_clock_out=None,
-            standard_end=None,
-            dinner_break_minutes=30,
-            overtime_start=None,
-            overtime_end=None,
-            raw_overtime_minutes=0,
-            overtime_minutes=0,
-            approval_text="",
-            start_time_text="09:30",
+    def test_missing_punch_creates_notification_without_discarding_lateness(self):
+        result = _result(
+            date(2026, 5, 6),
+            first_clock_in=datetime(2026, 5, 6, 10, 35),
+            start_time_text="10:35",
+            late_minutes=35,
+            late_grace_minutes=30,
+            late_chargeable_minutes=5,
             raw_punch_count=1,
             valid_raw_punch_count=1,
             punch_pair_complete=False,
@@ -151,8 +167,81 @@ class OvertimeReportWriterTest(unittest.TestCase):
         summary = workbook["员工汇总"]
         self.assertEqual(notification["A2"].value, "Alice")
         self.assertEqual(notification["E2"].value, "下班打卡")
-        self.assertEqual(summary["C2"].value, "待补卡，汇总未生效")
+        self.assertEqual(summary["C2"].value, "待补卡，缺卡日不计加班")
         self.assertEqual(summary["E2"].value, 1)
+        self.assertEqual(summary["N2"].value, 5)
+        detail = dict(zip(*workbook["Alice"].values))
+        self.assertIn("扣工资 5 分钟", detail["加班计算说明"])
+        workbook.close()
+
+    def test_single_extra_card_retains_direction_for_lateness_and_notification(self):
+        config = AppConfig()
+        for extra, late, missing in (
+            ((("10:07", "迟到"),), 7, "下班打卡"),
+            ((("", ""), ("", ""), ("", ""), ("18:00", "正常")), 0, "上班打卡"),
+        ):
+            result = OvertimeRule(config).calculate(DailyAttendance(
+                "Alice", "u1", date(2026, 5, 6), "A 09:30-18:30", additional_punches=extra,
+            ), [])
+            self.assertEqual(result.late_minutes, late)
+            self.assertEqual(_supplement_punch_issue(result, config)[0], missing)
+
+    def test_invalid_daily_card_does_not_supply_a_missing_direction(self):
+        config = AppConfig()
+        result = OvertimeRule(config).calculate(
+            DailyAttendance("Alice", "u1", date(2026, 5, 6), "A 09:30-18:30",
+                            start_time_text="10:15", start_result="打卡无效"),
+            [PunchRecord("Alice", "u1", datetime(2026, 5, 6, 10, 15), "正常", 1)],
+        )
+        self.assertEqual(result.late_minutes, 0)
+        self.assertIn("方向不明", _supplement_punch_issue(result, config)[1])
+
+    def test_short_punches_with_unknown_direction_are_reported_for_correction(self):
+        config = AppConfig()
+        result = OvertimeRule(config).calculate(
+            DailyAttendance("Alice", "u1", date(2026, 5, 6), "A 09:30-18:30"),
+            [PunchRecord("Alice", "u1", datetime(2026, 5, 6, 10, minute), "正常", i)
+             for i, minute in enumerate((1, 20))],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.xlsx"
+            OvertimeReportWriter(config).write(path, [result])
+            workbook = load_workbook(path, data_only=True)
+            try:
+                notification = dict(zip(*workbook["待补卡通知"].values))
+                self.assertIn("方向不明", notification["原因"])
+                self.assertIn("方向不明", str(list(workbook["异常数据"].values)))
+                self.assertEqual(dict(zip(*workbook["Alice"].values))["规则后迟到分钟"], 0)
+            finally:
+                workbook.close()
+
+    def test_pending_overtime_excluded_from_all_summary_counts_and_minutes(self):
+        config = AppConfig()
+        result = OvertimeRule(config).calculate(DailyAttendance(
+            "Alice", "u1", date(2026, 9, 26), "休息", start_time_text="10:17", end_time_text="19:30",
+            approval_text="加班09-26 10:00到09-26 19:00",
+        ), [])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.xlsx"
+            OvertimeReportWriter(config).write(path, [result])
+            workbook = load_workbook(path, data_only=True)
+            try:
+                for sheet, count, credited, pending in (
+                    ("总览", "加班天数", "加班时间（分钟）", "待审核加班时间（分钟）"),
+                    ("员工汇总", "计入加班天数", "计入加班分钟", "待审核加班分钟"),
+                    ("每日汇总", "加班人数", "加班分钟", "待审核加班分钟"),
+                ):
+                    row = dict(zip(*workbook[sheet].values))
+                    self.assertEqual((row[count], row[credited], row[pending]), (0, 0, 463))
+                review = dict(zip(*workbook["待审核清单"].values))
+                self.assertEqual(review["起止误差合计(分钟)"], 47)
+                self.assertEqual(review["实际加班分钟"], 463)
+                self.assertEqual(review["待审核加班分钟"], 463)
+                self.assertNotIn("HR加班审核", review)
+                self.assertEqual(dict(zip(*workbook["总览"].values))["人工确认状态"], "无")
+                self.assertEqual(dict(zip(*workbook["加班明细"].values))["计入加班分钟"], 0)
+            finally:
+                workbook.close()
 
     def test_report_separates_late_minutes_and_removes_overtime_cap_columns(self):
         result = OvertimeResult(
@@ -225,12 +314,10 @@ class OvertimeReportWriterTest(unittest.TestCase):
         summary = workbook["员工汇总"]
         self.assertEqual(manual_sheet["A2"].value, "原始记录")
         self.assertEqual(manual_sheet["G2"].value, "25:00")
-        self.assertEqual(manual_sheet.auto_filter.ref, "A1:N2")
+        self.assertEqual(manual_sheet.auto_filter.ref, "A1:L2")
         self.assertTrue(manual_sheet["G2"].alignment.wrap_text)
-        self.assertEqual(len(manual_sheet.data_validations.dataValidation), 1)
-        validation = manual_sheet.data_validations.dataValidation[0]
-        self.assertIn("更正源数据后重跑", validation.formula1)
-        self.assertEqual(str(validation.sqref), "M2")
+        self.assertFalse(manual_sheet.data_validations.dataValidation)
+        self.assertNotIn("HR加班审核", [cell.value for cell in workbook["待审核清单"][1]])
         self.assertEqual(summary["C2"].value, "待人工确认，汇总未生效")
         self.assertEqual(summary["D2"].value, 1)
 
@@ -256,6 +343,7 @@ class OvertimeReportWriterTest(unittest.TestCase):
         headers = [cell.value for cell in employee[1]]
         leak_column = headers.index("漏卡") + 1
         self.assertEqual(employee.max_row, 32)
+        self.assertEqual(employee.cell(3, headers.index("日类型") + 1).value, "缺少每日统计记录")
         self.assertEqual(employee.cell(2, 1).value.date(), date(2026, 5, 1))
         self.assertEqual(employee.cell(32, 1).value.date(), date(2026, 5, 31))
         self.assertEqual(employee.cell(32, leak_column).value, "下班打卡")
