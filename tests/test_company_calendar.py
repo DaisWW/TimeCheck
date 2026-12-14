@@ -12,7 +12,8 @@ from attendance_analyzer import cli
 from attendance_analyzer.company_calendar import CompanyHoliday
 from attendance_analyzer.config import AppConfig, RestDayConfig, WorkdayConfig
 from attendance_analyzer.models import DailyAttendance, PunchRecord
-from attendance_analyzer.report_writer import OvertimeReportWriter, _supplement_punch_issue
+from attendance_analyzer.report_review import supplement_punch_issue
+from attendance_analyzer.report_writer import OvertimeReportWriter
 from attendance_analyzer.rules import OvertimeRule
 
 
@@ -152,7 +153,7 @@ class CompanyHolidayRuleTest(unittest.TestCase):
         self.assertEqual(result.leave_work_minutes, 0)
         self.assertEqual(result.required_work_minutes, 0)
         self.assertEqual(result.late_minutes, 0)
-        self.assertIsNone(_supplement_punch_issue(result, config))
+        self.assertIsNone(supplement_punch_issue(result, config))
 
     def test_full_day_work_uses_rest_day_approval_and_lunch(self):
         _, result = calculate("全天", "09:30", "18:30", "加班10-19 09:30到10-19 18:30")
@@ -259,11 +260,11 @@ class CompanyHolidayRuleTest(unittest.TestCase):
                 else:
                     self.assertEqual(result.leave_work_minutes, expected)
                     self.assertEqual(result.leave_deductible_minutes, expected)
-                    self.assertIsNone(_supplement_punch_issue(result, config))
+                    self.assertIsNone(supplement_punch_issue(result, config))
 
     def test_remaining_half_day_still_requires_punches(self):
         config, result = calculate("上午", "13:30")
-        self.assertIsNotNone(_supplement_punch_issue(result, config))
+        self.assertIsNotNone(supplement_punch_issue(result, config))
 
     def test_partial_approval_does_not_exempt_remaining_work_without_punches(self):
         config = calendar_config("上午")
@@ -275,7 +276,7 @@ class CompanyHolidayRuleTest(unittest.TestCase):
                     approval_text=f"{kind}10-19 13:30到10-19 14:30",
                 )
                 result = OvertimeRule(config).calculate(day, [])
-                self.assertIsNotNone(_supplement_punch_issue(result, config))
+                self.assertIsNotNone(supplement_punch_issue(result, config))
 
     def test_full_remaining_work_approval_union_exempts_punches_without_double_counting(self):
         config = calendar_config("上午")
@@ -287,7 +288,7 @@ class CompanyHolidayRuleTest(unittest.TestCase):
             with self.subTest(approval=approval):
                 day = DailyAttendance("Alice", "u1", DAY, "A 09:30-18:30", approval_text=approval)
                 result = OvertimeRule(config).calculate(day, [])
-                self.assertEqual(_supplement_punch_issue(result, config) is None, exempt)
+                self.assertEqual(supplement_punch_issue(result, config) is None, exempt)
 
     def test_afternoon_overtime_crossing_midnight_is_counted_once(self):
         config = calendar_config("下午")

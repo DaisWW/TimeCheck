@@ -8,9 +8,10 @@ from openpyxl import Workbook, load_workbook
 from attendance_analyzer.config import AppConfig, RestDayConfig
 from attendance_analyzer.models import DailyAttendance, InputIssue, OvertimeResult, PunchRecord
 from attendance_analyzer.rules import OvertimeRule
+from attendance_analyzer.report_review import supplement_punch_issue
 from attendance_analyzer.report_writer import (
     OvertimeReportWriter, RED_FILL, RED_FONT, _finish_sheet, _mark_row,
-    _style_header, _supplement_punch_issue,
+    _style_header,
 )
 
 
@@ -74,7 +75,7 @@ class OvertimeReportWriterTest(unittest.TestCase):
     def test_configured_holiday_without_attendance_does_not_require_punches(self):
         config = AppConfig(rest_day=RestDayConfig(holiday_dates=(date(2026, 10, 1),)))
         result = _result(date(2026, 10, 1), overtime_type="节假日", notes=["有效上下班打卡不足"])
-        self.assertIsNone(_supplement_punch_issue(result, config))
+        self.assertIsNone(supplement_punch_issue(result, config))
 
     def test_attendance_and_pending_leave_categories_remain_visible(self):
         result = _result(
@@ -142,7 +143,7 @@ class OvertimeReportWriterTest(unittest.TestCase):
             notes=["有效上下班打卡不足"],
         )
 
-        self.assertIsNone(_supplement_punch_issue(result, AppConfig()))
+        self.assertIsNone(supplement_punch_issue(result, AppConfig()))
 
     def test_missing_punch_creates_notification_without_discarding_lateness(self):
         result = _result(
@@ -184,7 +185,7 @@ class OvertimeReportWriterTest(unittest.TestCase):
                 "Alice", "u1", date(2026, 5, 6), "A 09:30-18:30", additional_punches=extra,
             ), [])
             self.assertEqual(result.late_minutes, late)
-            self.assertEqual(_supplement_punch_issue(result, config)[0], missing)
+            self.assertEqual(supplement_punch_issue(result, config)[0], missing)
 
     def test_invalid_daily_card_does_not_supply_a_missing_direction(self):
         config = AppConfig()
@@ -194,7 +195,7 @@ class OvertimeReportWriterTest(unittest.TestCase):
             [PunchRecord("Alice", "u1", datetime(2026, 5, 6, 10, 15), "正常", 1)],
         )
         self.assertEqual(result.late_minutes, 0)
-        self.assertIn("方向不明", _supplement_punch_issue(result, config)[1])
+        self.assertIn("方向不明", supplement_punch_issue(result, config)[1])
 
     def test_short_punches_with_unknown_direction_are_reported_for_correction(self):
         config = AppConfig()

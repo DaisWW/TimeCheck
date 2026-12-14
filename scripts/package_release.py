@@ -112,7 +112,7 @@ def create_release_zip(source_dir: Path) -> Path:
     for name in (
         "__init__", "analyzer", "approval", "cli", "company_calendar", "config",
         "config_forms", "excel_reader", "file_manager", "gui", "job_runner",
-        "models", "report_writer", "rules", "time_utils", "web_api", "workday",
+        "models", "report_review", "report_writer", "rules", "time_utils", "web_api", "workday",
     ):
         relative = f"attendance_analyzer/{name}.py"
         files[relative] = relative
