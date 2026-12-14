@@ -72,6 +72,26 @@ class OvertimeReportWriterTest(unittest.TestCase):
             finally:
                 saved.close()
 
+    def test_reusing_writer_recomputes_review_for_the_same_employee_and_date(self):
+        writer = OvertimeReportWriter(AppConfig())
+        day = date(2026, 8, 3)
+        incomplete = _result(day, start_time_text="09:30", start_result="正常")
+        complete = OvertimeRule(AppConfig()).calculate(
+            DailyAttendance("Alice", "u1", day, "A", start_time_text="09:30", end_time_text="20:00"), [],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.xlsx"
+            for result, missing in ((incomplete, 1), (complete, 0)):
+                writer.write(path, [result])
+                workbook = load_workbook(path)
+                try:
+                    self.assertEqual(workbook["员工汇总"]["E2"].value, missing)
+                    self.assertEqual(workbook["每日汇总"]["E2"].value, missing)
+                    self.assertEqual(workbook["待补卡通知"]["A2"].value, "Alice" if missing else "未发现待补卡记录")
+                    self.assertEqual(workbook["异常数据"]["A2"].value, "待补卡" if missing else "未发现异常数据")
+                finally:
+                    workbook.close()
+
     def test_configured_holiday_without_attendance_does_not_require_punches(self):
         config = AppConfig(rest_day=RestDayConfig(holiday_dates=(date(2026, 10, 1),)))
         result = _result(date(2026, 10, 1), overtime_type="节假日", notes=["有效上下班打卡不足"])

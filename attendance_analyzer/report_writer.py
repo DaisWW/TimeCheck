@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import copy
 from datetime import date, datetime, timedelta
+from itertools import chain, groupby
 from pathlib import Path
 import re
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -16,10 +17,7 @@ from openpyxl.writer.excel import ExcelWriter
 
 from .config import AppConfig
 from .models import InputIssue, OvertimeResult
-from .report_review import (
-    anomalies_for, approval_status, calculation_status, needs_review,
-    review_reason, review_type, summary_status, supplement_punch_issue,
-)
+from .report_review import ReviewedDay, review_day, review_type, summary_status
 from .time_utils import fmt_dt, fmt_time
 from .workday import NON_DEDUCTIBLE_LEAVE_TYPES
 
@@ -51,7 +49,8 @@ class OvertimeReportWriter:
     ) -> None:
         input_issues = input_issues or []
         results = sorted(results, key=lambda item: (item.work_date, item.employee_name, item.user_id))
-        grouped = _group_results(results)
+        days = [review_day(result, self._config) for result in results]
+        grouped = _group_by_employee(days)
         issues_by_employee: dict[tuple[str, str], list[InputIssue]] = defaultdict(list)
         for issue in input_issues:
             issues_by_employee[(issue.employee_name, issue.user_id)].append(issue)
@@ -67,26 +66,26 @@ class OvertimeReportWriter:
         # Employee tabs are the primary detailed view. They show every
         # calendar date in the input period, including days without punches.
         used_names = {"总览"}
-        for employee_index, ((name, user_id), items) in enumerate(grouped.items(), 1):
+        for employee_index, ((name, user_id), employee_days) in enumerate(grouped.items(), 1):
             sheet_name = _unique_sheet_name(name, used_names, employee_index)
             employee_sheet = workbook.create_sheet(sheet_name)
             self._write_employee_detail(
                 employee_sheet,
-                items,
+                employee_days,
                 issues_by_employee.get((name, user_id), []),
                 dates,
             )
             if self._stage:
                 self._stage("report", f"已生成 {employee_index} / {len(grouped)} 份员工明细")
 
-        self._write_supplement_punch_notifications(workbook.create_sheet("待补卡通知"), results)
-        self._write_approval_reviews(workbook.create_sheet("待审核清单"), results)
+        self._write_supplement_punch_notifications(workbook.create_sheet("待补卡通知"), days)
+        self._write_approval_reviews(workbook.create_sheet("待审核清单"), days)
         self._write_input_issues(workbook.create_sheet("待人工确认"), input_issues)
-        self._write_anomalies(workbook.create_sheet("异常数据"), results)
-        self._write_daily_summary(workbook.create_sheet("每日汇总"), results, input_issues)
+        self._write_anomalies(workbook.create_sheet("异常数据"), days)
+        self._write_daily_summary(workbook.create_sheet("每日汇总"), days, input_issues)
 
         # Retain the former all-person tabs for existing HR scripts.
-        self._write_detail(workbook.create_sheet("加班明细"), results)
+        self._write_detail(workbook.create_sheet("加班明细"), days)
         self._write_employee_summary(workbook.create_sheet("员工汇总"), grouped, issues_by_employee)
         self._write_config(workbook.create_sheet("配置"), output_path, input_issues)
 
@@ -99,14 +98,14 @@ class OvertimeReportWriter:
         with ZipFile(output_path, "w", ZIP_DEFLATED, allowZip64=True, compresslevel=1) as archive:
             ExcelWriter(workbook, archive).save()
 
+    @staticmethod
     def _write_overview(
-        self,
         sheet,
-        grouped: dict[tuple[str, str], list[OvertimeResult]],
+        grouped: dict[tuple[str, str], list[ReviewedDay]],
         issues_by_employee: dict[tuple[str, str], list[InputIssue]],
         dates: list[date],
     ) -> None:
-        leave_types = _leave_types(grouped.values())
+        leave_types = _leave_types(chain.from_iterable(grouped.values()))
         legacy_headers = [
             "姓名", "UserId", "统计期间", "统计状态", "记录天数", "有效统计天数",
             "加班天数", "加班总分钟", "加班总小时", "工作日加班分钟", "休息日加班分钟",
@@ -149,12 +148,9 @@ class OvertimeReportWriter:
             header_index.setdefault(str(value), index)
 
         period_text = _period_text(dates)
-        for (name, user_id), items in grouped.items():
-            issues = issues_by_employee.get((name, user_id), [])
-            output_row = _overview_row(
-                name, user_id, period_text, items, len(issues),
-                sum(issue.blocks_summary for issue in issues), self._config, leave_types,
-            )
+        for employee, days in grouped.items():
+            issues = issues_by_employee.get(employee, [])
+            output_row = _overview_row(days, issues, period_text, leave_types)
             cells = _append_row(sheet, output_row)
             if output_row[header_index["漏卡天数"]]:
                 _mark_row(cells, RED_FILL, RED_FONT)
@@ -188,11 +184,11 @@ class OvertimeReportWriter:
     def _write_employee_detail(
         self,
         sheet,
-        items: list[OvertimeResult],
+        days: list[ReviewedDay],
         input_issues: list[InputIssue],
         dates: list[date],
     ) -> None:
-        leave_types = _leave_types([items])
+        leave_types = _leave_types(days)
         headers = [
             "日期", "星期", "班次", "日类型", "每日统计上班打卡", "上班打卡结果",
             "每日统计下班打卡", "下班打卡结果", "首个有效打卡", "最后有效打卡",
@@ -215,11 +211,12 @@ class OvertimeReportWriter:
 
         header_index = {str(value): index for index, value in enumerate(headers)}
 
-        by_date = {item.work_date: item for item in items}
+        by_date = {day.result.work_date: day for day in days}
         issue_counts = Counter(issue.work_date for issue in input_issues)
         for work_date in dates:
-            result = by_date.get(work_date)
-            values = _employee_detail_row(result, work_date, issue_counts[work_date], self._config, leave_types)
+            day = by_date.get(work_date)
+            result = day.result if day else None
+            values = _employee_detail_row(day, work_date, issue_counts[work_date], self._config, leave_types)
             holiday = self._config.company_holiday_on(work_date)
             cells = _append_row(sheet, values + [
                 result.business_attendance_minutes if result else 0,
@@ -255,7 +252,8 @@ class OvertimeReportWriter:
 
         _style_header(sheet)
 
-    def _write_detail(self, sheet, results: list[OvertimeResult]) -> None:
+    @staticmethod
+    def _write_detail(sheet, days: list[ReviewedDay]) -> None:
         headers = [
             "姓名", "UserId", "日期", "班次", "加班类型", "上班打卡", "下班打卡", "弹性下班",
             "午休扣除(分钟)", "晚餐扣除(分钟)", "加班开始", "加班结束", "原始加班分钟",
@@ -268,15 +266,15 @@ class OvertimeReportWriter:
             "公司放假抵扣迟到分钟", "当天应出勤分钟",
         ]
         sheet.append(headers)
-        for result in results:
-            missing = supplement_punch_issue(result, self._config) is not None
-            cells = _append_row(sheet, _legacy_detail_row(result, self._config, missing))
-            if missing:
+        for day in days:
+            cells = _append_row(sheet, _legacy_detail_row(day))
+            if day.supplement:
                 _mark_row(cells, RED_FILL, RED_FONT)
         _style_header(sheet)
 
+    @staticmethod
     def _write_employee_summary(
-        self, sheet, grouped: dict[tuple[str, str], list[OvertimeResult]],
+        sheet, grouped: dict[tuple[str, str], list[ReviewedDay]],
         issues_by_employee: dict[tuple[str, str], list[InputIssue]],
     ) -> None:
         sheet.append([
@@ -285,10 +283,9 @@ class OvertimeReportWriter:
             "请假抵扣迟到分钟", "宽限迟到分钟", "扣款迟到分钟",
             "待审核加班分钟",
         ])
-        for (name, user_id), items in grouped.items():
+        for (name, user_id), days in grouped.items():
             blocking_issue_count = sum(issue.blocks_summary for issue in issues_by_employee.get((name, user_id), ()))
-            supplement_count = sum(supplement_punch_issue(item, self._config) is not None for item in items)
-            review_count = sum(needs_review(item) for item in items)
+            items, supplement_count, review_count = _summary_items(days)
             minutes = sum(item.overtime_minutes for item in items)
             row = [
                 name, user_id, summary_status(blocking_issue_count, supplement_count, review_count),
@@ -303,12 +300,10 @@ class OvertimeReportWriter:
                 _mark_row(cells, RED_FILL, RED_FONT)
         _style_header(sheet)
 
+    @staticmethod
     def _write_daily_summary(
-        self, sheet, results: list[OvertimeResult], input_issues: list[InputIssue]
+        sheet, days: list[ReviewedDay], input_issues: list[InputIssue]
     ) -> None:
-        grouped: dict[date, list[OvertimeResult]] = defaultdict(list)
-        for result in results:
-            grouped[result.work_date].append(result)
         sheet.append([
             "日期", "统计状态", "人工确认条数", "阻断输入条数", "漏卡人数", "待审核人数",
             "加班人数", "加班分钟", "加班小时", "工作日加班分钟", "休息日加班分钟", "节假日加班分钟",
@@ -319,11 +314,11 @@ class OvertimeReportWriter:
         ])
         issues_by_date = Counter(issue.work_date for issue in input_issues)
         blocking_by_date = Counter(issue.work_date for issue in input_issues if issue.blocks_summary)
-        for work_date, items in grouped.items():
+        # write 已按考勤日期排序，每次只汇总一天。
+        for work_date, daily_records in groupby(days, key=lambda day: day.result.work_date):
             issue_count = issues_by_date[work_date]
             blocking = blocking_by_date[work_date]
-            supplement = sum(supplement_punch_issue(item, self._config) is not None for item in items)
-            reviews = sum(needs_review(item) for item in items)
+            items, supplement, reviews = _summary_items(daily_records)
             minutes = sum(item.overtime_minutes for item in items)
             status = summary_status(blocking, supplement, reviews, issue_count)
             cells = _append_row(sheet, [
@@ -348,14 +343,15 @@ class OvertimeReportWriter:
                 _mark_cells(cells, {1, 2}, YELLOW_FILL, None)
         _style_header(sheet)
 
-    def _write_supplement_punch_notifications(self, sheet, results: list[OvertimeResult]) -> None:
+    @staticmethod
+    def _write_supplement_punch_notifications(sheet, days: list[ReviewedDay]) -> None:
         sheet.append(["姓名", "UserId", "日期", "班次", "需补打卡", "原因", "关联审批单", "建议通知"])
         notification_count = 0
-        for result in results:
-            issue = supplement_punch_issue(result, self._config)
-            if issue is None:
+        for day in days:
+            if not day.supplement:
                 continue
-            missing_type, reason = issue
+            result = day.result
+            missing_type, reason = day.supplement
             cells = _append_row(sheet, [
                 result.employee_name, result.user_id, result.work_date, result.shift, missing_type,
                 reason, result.approval_text,
@@ -367,7 +363,7 @@ class OvertimeReportWriter:
             sheet.append(["未发现待补卡记录"])
         _style_header(sheet)
 
-    def _write_approval_reviews(self, sheet, results: list[OvertimeResult]) -> None:
+    def _write_approval_reviews(self, sheet, days: list[ReviewedDay]) -> None:
         sheet.append([
             "姓名", "UserId", "日期", "加班类型", "审核类型", "实际首个打卡", "实际最后打卡",
             "实际加班分钟", "请假有效分钟", "请假重叠分钟", "审批加班分钟", "差异(分钟)",
@@ -376,9 +372,10 @@ class OvertimeReportWriter:
             "待审核加班分钟", "起止误差合计(分钟)",
         ])
         review_count = 0
-        for result in results:
-            if not needs_review(result):
+        for day in days:
+            if not day.review_reason:
                 continue
+            result = day.result
             company_minutes = result.company_holiday_overtime_minutes + result.pending_company_holiday_minutes
             checks = result.approval_checks
             errors = [c for c in checks if c.time_error_minutes is not None]
@@ -392,7 +389,7 @@ class OvertimeReportWriter:
                 result.actual_overtime_minutes, result.leave_work_minutes, result.leave_overlap_minutes,
                 result.approval_overtime_minutes, result.approval_difference_minutes,
                 self._config.rest_day.approval_difference_tolerance_minutes, result.approval_text,
-                review_reason(result), "是",
+                day.review_reason, "是",
                 result.company_holiday_period, company_minutes,
                 "、".join(c.scope for c in checks) or "无须核对加班",
                 sum(c.actual_minutes for c in checks),
@@ -404,15 +401,16 @@ class OvertimeReportWriter:
             sheet.append(["未发现待审核记录"])
         _style_header(sheet)
 
-    def _write_anomalies(self, sheet, results: list[OvertimeResult]) -> None:
+    @staticmethod
+    def _write_anomalies(sheet, days: list[ReviewedDay]) -> None:
         sheet.append([
             "异常类型", "姓名", "UserId", "日期", "班次", "上班打卡结果", "下班打卡结果",
             "原始记录数", "有效原始记录数", "使用每日统计兜底", "关联审批单", "说明",
         ])
         anomaly_count = 0
-        for result in results:
-            supplement = supplement_punch_issue(result, self._config)
-            for anomaly_type, message in anomalies_for(result, self._config, supplement):
+        for day in days:
+            result = day.result
+            for anomaly_type, message in day.anomalies:
                 cells = _append_row(sheet, [
                     anomaly_type, result.employee_name, result.user_id, result.work_date, result.shift,
                     result.start_result, result.end_result, result.raw_punch_count, result.valid_raw_punch_count,
@@ -427,7 +425,8 @@ class OvertimeReportWriter:
             sheet.append(["未发现异常数据"])
         _style_header(sheet)
 
-    def _write_input_issues(self, sheet, input_issues: list[InputIssue]) -> None:
+    @staticmethod
+    def _write_input_issues(sheet, input_issues: list[InputIssue]) -> None:
         sheet.append([
             "来源工作表", "源行号", "姓名", "UserId", "考勤日期", "字段", "原始值", "问题",
             "对统计的影响", "建议处理", "问题类型", "阻断自动汇总",
@@ -507,10 +506,10 @@ class OvertimeReportWriter:
         _style_header(sheet)
 
 
-def _group_results(results: list[OvertimeResult]) -> dict[tuple[str, str], list[OvertimeResult]]:
-    grouped: dict[tuple[str, str], list[OvertimeResult]] = defaultdict(list)
-    for result in results:
-        grouped[(result.employee_name, result.user_id)].append(result)
+def _group_by_employee(days: list[ReviewedDay]) -> dict[tuple[str, str], list[ReviewedDay]]:
+    grouped: dict[tuple[str, str], list[ReviewedDay]] = defaultdict(list)
+    for day in days:
+        grouped[(day.result.employee_name, day.result.user_id)].append(day)
     return dict(sorted(grouped.items()))
 
 
@@ -538,35 +537,31 @@ def _unique_sheet_name(name: str, used: set[str], index: int) -> str:
     return candidate
 
 
-def _leave_types(groups: object) -> list[str]:
-    found: set[str] = set()
-    for group in groups:
-        for result in group:
-            found.update(result.leave_minutes_by_type)
+def _leave_types(days: Iterable[ReviewedDay]) -> list[str]:
+    found = {kind for day in days for kind in day.result.leave_minutes_by_type}
     ordered = [kind for kind in KNOWN_LEAVE_TYPES if kind in found]
     ordered.extend(sorted(found - set(ordered)))
     return ordered
 
 
+def _summary_items(days: Iterable[ReviewedDay]) -> tuple[list[OvertimeResult], int, int]:
+    results = []
+    supplements = reviews = 0
+    for day in days:
+        results.append(day.result)
+        supplements += day.supplement is not None
+        reviews += bool(day.review_reason)
+    return results, supplements, reviews
+
+
 def _overview_row(
-    name: str,
-    user_id: str,
-    period_text: str,
-    items: list[OvertimeResult],
-    all_issue_count: int,
-    blocking_issue_count: int,
-    config: AppConfig,
-    leave_types: list[str],
+    days: list[ReviewedDay], input_issues: list[InputIssue], period_text: str, leave_types: list[str],
 ) -> list[object]:
+    items, supplement_count, review_count = _summary_items(days)
+    all_issue_count = len(input_issues)
+    blocking_issue_count = sum(issue.blocks_summary for issue in input_issues)
     minutes = sum(item.overtime_minutes for item in items)
-    supplement_count = 0
-    anomaly_dates = set()
-    for item in items:
-        supplement = supplement_punch_issue(item, config)
-        supplement_count += supplement is not None
-        if anomalies_for(item, config, supplement):
-            anomaly_dates.add(item.work_date)
-    review_count = sum(needs_review(item) for item in items)
+    anomaly_dates = {day.result.work_date for day in days if day.anomalies}
     type_minutes = {kind: sum(item.leave_minutes_by_type.get(kind, 0) for item in items) for kind in leave_types}
     effective_leave = sum(item.leave_work_minutes for item in items)
     known_minutes = sum(type_minutes.values())
@@ -596,7 +591,7 @@ def _overview_row(
         sum(bool(item.leave_work_minutes and item.actual_overtime_minutes) for item in items),
     ]
     return [
-        name, user_id, period_text,
+        items[0].employee_name, items[0].user_id, period_text,
         summary_status(blocking_issue_count, supplement_count, review_count, all_issue_count),
         sum(item.overtime_type != "未排班" for item in items), sum(item.punch_pair_complete for item in items),
         sum(item.has_overtime for item in items),
@@ -614,13 +609,13 @@ def _overview_row(
 
 
 def _employee_detail_row(
-    result: OvertimeResult | None,
+    day: ReviewedDay | None,
     work_date: date,
     issue_count: int,
     config: AppConfig,
     leave_types: list[str],
 ) -> list[object]:
-    if result is None:
+    if day is None:
         day_type = _calendar_day_type(work_date, config)
         holiday = config.company_holiday_on(work_date)
         exempt = bool(holiday and holiday.period == "全天")
@@ -632,11 +627,11 @@ def _employee_detail_row(
             "公司放假，免考勤" if exempt else "缺少每日统计记录", "",
         ]
 
-    supplement = supplement_punch_issue(result, config)
-    anomaly_types = [kind for kind, _ in anomalies_for(result, config, supplement)]
+    result = day.result
+    anomaly_types = [kind for kind, _ in day.anomalies]
     if issue_count:
         anomaly_types.append("待人工确认")
-    anomaly_status = "、".join(dict.fromkeys(anomaly_types)) or "正常"
+    anomaly_status = "、".join(anomaly_types) or "正常"
     leave_types_text = "、".join(sorted(result.leave_minutes_by_type))
     known_minutes = sum(result.leave_minutes_by_type.get(kind, 0) for kind in leave_types)
     other_leave = max(result.leave_work_minutes - known_minutes, 0)
@@ -649,20 +644,21 @@ def _employee_detail_row(
         result.raw_punch_count, result.valid_raw_punch_count, "是" if result.used_daily_fallback else "否",
         result.source_row, fmt_time(result.overtime_start), fmt_time(result.overtime_end),
         result.raw_overtime_minutes, result.lunch_break_minutes, result.dinner_break_minutes,
-        result.overtime_minutes, result.overtime_hours, _calculation_text(result), result.approval_text,
+        result.overtime_minutes, result.overtime_hours, day.explanation, result.approval_text,
         leave_types_text, result.approved_leave_minutes, result.leave_work_minutes,
         *[result.leave_minutes_by_type.get(kind, 0) for kind in leave_types], other_leave,
         result.leave_non_deductible_minutes, result.leave_deductible_minutes, result.leave_overlap_minutes,
         result.late_raw_minutes, result.late_leave_exempt_minutes, result.late_minutes,
         result.late_occurrence_number, result.late_grace_minutes, result.late_chargeable_minutes,
         result.late_status, result.approval_overtime_minutes, result.approval_difference_minutes,
-        approval_status(result), supplement[0] if supplement else "", issue_count,
-        "待处理" if issue_count else "无", anomaly_status, calculation_status(result, config, supplement is not None),
+        day.approval_status, day.supplement[0] if day.supplement else "", issue_count,
+        "待处理" if issue_count else "无", anomaly_status, day.status,
         "；".join(result.notes),
     ]
 
 
-def _legacy_detail_row(result: OvertimeResult, config: AppConfig, missing: bool) -> list[object]:
+def _legacy_detail_row(day: ReviewedDay) -> list[object]:
+    result = day.result
     return [
         result.employee_name, result.user_id, result.work_date, result.shift, result.overtime_type,
         fmt_dt(result.first_clock_in), fmt_dt(result.last_clock_out), fmt_time(result.standard_end),
@@ -671,10 +667,10 @@ def _legacy_detail_row(result: OvertimeResult, config: AppConfig, missing: bool)
         result.overtime_hours, result.approval_text, result.approved_leave_minutes, result.leave_work_minutes,
         "、".join(sorted(result.leave_minutes_by_type)), result.leave_non_deductible_minutes,
         result.leave_deductible_minutes, result.leave_overlap_minutes, result.approval_overtime_minutes,
-        result.approval_difference_minutes, approval_status(result), result.late_raw_minutes,
+        result.approval_difference_minutes, day.approval_status, result.late_raw_minutes,
         result.late_leave_exempt_minutes, result.late_minutes, result.late_occurrence_number,
         result.late_grace_minutes, result.late_chargeable_minutes, result.late_status,
-        calculation_status(result, config, missing), "；".join(result.notes), _calculation_text(result),
+        day.status, "；".join(result.notes), day.explanation,
         result.company_holiday_period, result.company_holiday_note, result.company_holiday_overtime_minutes,
         result.workday_overtime_minutes, result.rest_day_overtime_minutes,
         result.late_company_holiday_exempt_minutes, result.required_work_minutes,
@@ -787,47 +783,3 @@ def _finish_sheet(sheet) -> None:
     if sheet.title == "待人工确认":
         for row in range(2, max_row + 1):
             sheet.row_dimensions[row].height = 48
-
-
-def _calculation_text(result: OvertimeResult) -> str:
-    leave_text = _leave_calculation_text(result)
-    if result.pending_overtime_minutes:
-        leave_text += f"；另有 {result.pending_overtime_minutes} 分钟加班待审核，未计入"
-    if result.business_attendance_minutes:
-        leave_text += f"；外出/出差按审批区间扣午休计出勤 {result.business_attendance_minutes} 分钟"
-    if result.company_holiday_period == "全天" and not result.has_attendance_signal:
-        return "公司全天放假，免考勤，不计迟到或请假；无实际加班。"
-    if result.company_holiday_period and result.overtime_type == "工作日":
-        return (
-            f"公司{result.company_holiday_period}放假；当天应出勤 {result.required_work_minutes} 分钟，"
-            f"标准下班 {fmt_time(result.standard_end)}；公司放假时段按休息日计 {result.company_holiday_overtime_minutes} 分钟"
-            f"（{fmt_time(result.company_holiday_overtime_start)}至{fmt_time(result.company_holiday_overtime_end)}），"
-            f"工作日加班另计 {result.workday_overtime_minutes} 分钟；合计 {result.overtime_minutes} 分钟；"
-            f"公司放假抵扣迟到 {result.late_company_holiday_exempt_minutes} 分钟，规则后迟到 {result.late_minutes} 分钟{leave_text}。"
-        )
-    if result.overtime_type != "工作日" and result.first_clock_in and result.last_clock_out:
-        deduction = f"固定午休扣除 {result.lunch_break_minutes} 分钟"
-        if result.dinner_break_minutes:
-            deduction += f"，晚餐扣除 {result.dinner_break_minutes} 分钟"
-        return f"{result.overtime_type}首个有效打卡 {fmt_time(result.first_clock_in)}，最后有效打卡 {fmt_time(result.last_clock_out)}；{deduction}；计入 {result.overtime_minutes} 分钟{leave_text}。"
-    late_text = ""
-    if result.late_minutes:
-        late_text = f"；规则后迟到 {result.late_minutes} 分钟，宽限 {result.late_grace_minutes} 分钟，扣工资 {result.late_chargeable_minutes} 分钟"
-    if result.first_clock_in is None or result.last_clock_out is None or result.standard_end is None:
-        notes = "；".join(result.notes) or "缺少有效上下班打卡"
-        return f"未计算加班，{notes}{late_text}{leave_text}。"
-    if result.first_clock_in.date() > result.work_date:
-        return f"次日 {fmt_time(result.first_clock_in)} 至 {fmt_time(result.last_clock_out)} 按实际间隔计算，归属原考勤日，不判迟到，计入加班 {result.overtime_minutes} 分钟{leave_text}。"
-    scheduled_start = result.standard_end + timedelta(minutes=result.dinner_break_minutes)
-    return f"首个有效打卡 {fmt_time(result.first_clock_in)}，弹性下班 {fmt_time(result.standard_end)}，晚餐 {result.dinner_break_minutes} 分钟，规定起算 {fmt_time(scheduled_start)}，实际起算 {fmt_time(result.overtime_start)}，最后有效打卡 {fmt_time(result.last_clock_out)}，计入 {result.overtime_minutes} 分钟{late_text}{leave_text}。"
-
-
-def _leave_calculation_text(result: OvertimeResult) -> str:
-    if not result.approved_leave_minutes:
-        return ""
-    text = f"；请假审批区间覆盖 {result.approved_leave_minutes} 分钟，按当天区间扣午休并限制日上限后有效 {result.leave_work_minutes} 分钟"
-    if result.late_leave_exempt_minutes:
-        text += f"，抵扣迟到 {result.late_leave_exempt_minutes} 分钟"
-    if result.leave_overlap_minutes:
-        text += f"，重叠 {result.leave_overlap_minutes} 分钟待 HR 确认"
-    return text
