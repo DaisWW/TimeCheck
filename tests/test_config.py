@@ -70,7 +70,7 @@ class ConfigTest(unittest.TestCase):
             ("workday", "flex_start_begin", "25:00", "时间"),
             ("workday", "flex_start_begin", "10:01", "早于"),
             ("workday", "rest_shift_keywords", [""], "非空"),
-            ("leave", "review", ["病假", "病假"], "重复"),
+            ("leave", "review", ["请假", "请假"], "重复"),
             ("leave", "deductible", ["年假"], "重复"),
             ("leave", "non_deductible", ["加班"], "冲突"),
             ("leave", "review", ["补卡申请"], "冲突"),

@@ -21,8 +21,8 @@ PUNCH_RESULTS = frozenset({
 @dataclass(frozen=True)
 class LeaveConfig:
     non_deductible: tuple[str, ...] = ("年假", "调休", "陪产假", "婚假")
-    deductible: tuple[str, ...] = ("事假",)
-    review: tuple[str, ...] = ("病假", "请假")
+    deductible: tuple[str, ...] = ("事假", "病假")
+    review: tuple[str, ...] = ("请假",)
 
     @property
     def types(self) -> tuple[str, ...]:

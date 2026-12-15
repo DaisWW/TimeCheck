@@ -245,7 +245,7 @@ class OvertimeRuleTest(unittest.TestCase):
                 self.assertEqual(result.leave_unclassified_minutes, 0)
                 self.assertFalse(result.leave_review_reason)
 
-    def test_business_trip_is_attendance_and_sick_leave_wage_classification_is_pending(self):
+    def test_business_trip_is_attendance(self):
         rule = OvertimeRule(AppConfig())
         for kind in ("外出", "出差"):
             with self.subTest(kind=kind):
@@ -256,16 +256,20 @@ class OvertimeRuleTest(unittest.TestCase):
                 self.assertEqual(result.business_attendance_minutes, 180)
                 self.assertEqual(result.leave_work_minutes, 0)
                 self.assertEqual(result.leave_deductible_minutes, 0)
-        for kind in ("病假", "请假"):
+
+    def test_sick_leave_is_unpaid_and_generic_leave_still_requires_review(self):
+        rule = OvertimeRule(AppConfig())
+        for kind, deductible, pending in (("病假", 180, 0), ("请假", 0, 180)):
             with self.subTest(kind=kind):
                 result = rule.calculate(DailyAttendance(
                     "Alice", "u1", date(2026, 8, 3), "A 09:30-18:30",
                     approval_text=f"{kind}08-03 09:00到08-03 12:00 3小时",
                 ), [])
-                self.assertEqual(result.leave_unclassified_minutes, 180)
+                self.assertEqual(result.leave_minutes_by_type, {kind: 180})
+                self.assertEqual(result.leave_deductible_minutes, deductible)
+                self.assertEqual(result.leave_unclassified_minutes, pending)
                 self.assertEqual(result.leave_non_deductible_minutes, 0)
-                self.assertEqual(result.leave_deductible_minutes, 0)
-                self.assertIn("工资分类未确认", result.leave_review_reason)
+                self.assertEqual(bool(result.leave_review_reason), bool(pending))
 
     def test_leave_uses_interval_minus_lunch_without_clipping_to_displayed_shift(self):
         result = OvertimeRule(AppConfig()).calculate(DailyAttendance(
@@ -574,7 +578,8 @@ class OvertimeRuleTest(unittest.TestCase):
         self.assertEqual(result.overtime_minutes, 60)
         self.assertEqual(result.reminded_overtime_minutes, 0)
         self.assertIn("重叠 60 分钟", result.leave_review_reason)
-        self.assertIn("工资分类未确认", result.leave_review_reason)
+        self.assertEqual(result.leave_deductible_minutes, 120)
+        self.assertNotIn("工资分类未确认", result.leave_review_reason)
         self.assertNotIn("是否可同时计薪", result.leave_review_reason)
 
     def test_approval_over_tolerance_warns_and_preserves_actual_for_audit(self):

@@ -127,7 +127,7 @@ class OvertimeReportWriterTest(unittest.TestCase):
         result = _result(
             date(2026, 8, 3), business_attendance_minutes=150,
             leave_work_minutes=60, leave_unclassified_minutes=60,
-            leave_review_reason="病假工资分类待确认", punch_pair_complete=True,
+            leave_review_reason="请假的工资分类未确认，请 HR 确认。", punch_pair_complete=True,
         )
         issue = InputIssue(
             "每日统计", 5, "Alice", "u1", date(2026, 8, 3), "关联的审批单",
@@ -167,29 +167,17 @@ class OvertimeReportWriterTest(unittest.TestCase):
             finally:
                 workbook.close()
 
-    def test_sick_leave_does_not_create_missing_punch_notification(self):
-        result = OvertimeResult(
-            employee_name="Alice",
-            user_id="u1",
-            work_date=date(2026, 7, 17),
-            shift="A 09:30-18:30",
-            first_clock_in=None,
-            last_clock_out=None,
-            standard_end=None,
-            dinner_break_minutes=30,
-            overtime_start=None,
-            overtime_end=None,
-            raw_overtime_minutes=0,
-            overtime_minutes=0,
+    def test_full_day_sick_leave_is_unpaid_without_review_or_missing_punch(self):
+        config = AppConfig()
+        result = OvertimeRule(config).calculate(DailyAttendance(
+            "Alice", "u1", date(2026, 7, 17), "A 09:30-18:30",
             approval_text="病假07-17 08:30到07-17 18:30 7.5小时",
-            start_result="请假",
-            end_result="请假",
-            punch_pair_complete=False,
-            approved_non_punch_minutes=450,
-            notes=["有效上下班打卡不足"],
-        )
-
-        self.assertIsNone(supplement_punch_issue(result, AppConfig()))
+            start_result="请假", end_result="请假",
+        ), [])
+        self.assertEqual(result.leave_deductible_minutes, 450)
+        self.assertEqual(result.leave_unclassified_minutes, 0)
+        self.assertFalse(result.leave_review_reason)
+        self.assertIsNone(supplement_punch_issue(result, config))
 
     def test_missing_punch_creates_notification_without_discarding_lateness(self):
         result = _result(
@@ -325,7 +313,7 @@ class OvertimeReportWriterTest(unittest.TestCase):
         config = AppConfig(workday=WorkdayConfig(require_overtime_approval=True))
         result = OvertimeRule(config).calculate(DailyAttendance(
             "Alice", "u1", date(2026, 11, 23), "A 09:30-18:30", start_time_text="09:30", end_time_text="20:00",
-            approval_text="病假11-23 10:00到11-23 11:00",
+            approval_text="请假11-23 10:00到11-23 11:00",
         ), [])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "result.xlsx"
