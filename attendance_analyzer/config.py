@@ -75,7 +75,7 @@ class OvertimeConfig:
 class RestDayConfig:
     fixed_lunch_start: time = time(12, 0)
     fixed_lunch_minutes: int = 90
-    approval_difference_tolerance_minutes: int = 30
+    approval_difference_tolerance_minutes: int = 60
     holiday_dates: tuple[date, ...] = ()
     dinner_break_start: time = time(18, 30)
     dinner_break_minutes: int = 0
@@ -231,7 +231,7 @@ RULE_FIELDS = (
     ('overtime', 'invalid_punch_prefixes', '加班', '无效打卡前缀', '打卡结果以这些字样开头时排除该卡；多个前缀用分号分隔；留空表示无'),
     ('rest_day', 'fixed_lunch_start', '非工作日', '固定午休开始时间', '固定午休起点；也用于工作日请假和迟到抵扣；格式为12:00'),
     ('rest_day', 'fixed_lunch_minutes', '非工作日', '固定午休分钟', '从固定午休起点持续的分钟数；也用于工作日请假和迟到抵扣'),
-    ('rest_day', 'approval_difference_tolerance_minutes', '加班', '审批起止误差合计容差分钟', '适用于所有需要审批的加班。开始和结束时间的绝对误差相加，超过容差时报告异常，相关加班不计入'),
+    ('rest_day', 'approval_difference_tolerance_minutes', '加班', '加班晚到与早走合计容差分钟', '晚到和早走合计超过容差时提醒 HR，重合部分照计。早到、晚走不增加时长。缺申请或完全错开时按有效卡对计算并提醒。'),
     ('rest_day', 'holiday_dates', '非工作日', '法定节假日日期', '仅填写法定节假日；例如2026-10-01;2026-10-02；留空表示未配置；调休工作日以班次为准'),
     ('rest_day', 'dinner_break_start', '非工作日', '晚餐开始时间', '非工作日晚餐扣除时段的起点；格式为18:30'),
     ('rest_day', 'dinner_break_minutes', '非工作日', '晚餐扣除分钟', '填0表示不扣非工作日晚餐；需要扣半小时则填30'),

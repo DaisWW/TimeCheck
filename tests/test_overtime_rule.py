@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta
 import unittest
 
 from attendance_analyzer.analyzer import AttendanceAnalyzer
-from attendance_analyzer.config import AppConfig, RestDayConfig, WorkdayConfig
+from attendance_analyzer.config import AppConfig, OvertimeConfig, RestDayConfig, WorkdayConfig
 from attendance_analyzer.excel_reader import fallback_punches
 from attendance_analyzer.models import DailyAttendance, PunchRecord
 from attendance_analyzer.rules import OvertimeRule
@@ -99,7 +99,7 @@ class OvertimeRuleTest(unittest.TestCase):
         self.assertEqual(result.late_leave_exempt_minutes, 120)
         self.assertEqual(result.late_minutes, 0)
         self.assertEqual(result.actual_overtime_minutes, 150)
-        self.assertEqual(result.pending_overtime_minutes, 0)
+        self.assertEqual(result.reminded_overtime_minutes, 0)
         self.assertEqual(result.overtime_minutes, 150)
         self.assertEqual(result.leave_deductible_minutes, 120)
         self.assertFalse(result.leave_review_reason)
@@ -268,7 +268,9 @@ class OvertimeRuleTest(unittest.TestCase):
             additional_punches=(("18:19", "正常"), ("20:00", "打卡无效:已更新")),
             approval_text="加班08-15 10:43到08-15 18:07 7.4小时",
         ), [])
-        self.assertEqual(result.overtime_minutes, 366)
+        self.assertEqual(result.actual_overtime_minutes, 366)
+        self.assertEqual(result.overtime_minutes, 354)
+        self.assertEqual(result.overtime_end, datetime(2026, 8, 15, 18, 7))
         self.assertEqual(result.approval_overtime_minutes, 354)
 
     def test_duplicate_timestamp_is_not_a_punch_pair(self):
@@ -422,45 +424,87 @@ class OvertimeRuleTest(unittest.TestCase):
         self.assertEqual(result.approval_difference_minutes, 1)
         self.assertEqual(result.approval_review_reason, "")
 
-    def test_approval_adds_absolute_endpoint_errors_and_credits_actual_time(self):
-        for start, end, error, expected in (
-            ("09:15", "17:45", 30, 450),
-            ("09:30", "18:00", 30, 450),
-            ("09:15", "18:16", 31, 0),
-            ("09:30", "17:30", 60, 0),
-            ("09:31", "18:00", 31, 0),
-            ("09:00", "18:31", 31, 0),
-            ("09:31", "18:31", 62, 0),
+    def test_approval_limits_credit_and_only_late_arrival_and_early_departure_warn(self):
+        for start, end, error, expected, warn in (
+            ("07:10", "20:00", 0, 570, False),
+            ("08:05", "19:00", 5, 565, False),
+            ("08:30", "18:30", 60, 510, False),
+            ("08:30", "18:29", 61, 509, True),
+            ("08:03", "20:04", 3, 567, False),
+            ("07:16", "17:47", 73, 497, True),
         ):
             with self.subTest(start=start, end=end):
                 result = OvertimeRule(AppConfig()).calculate(DailyAttendance(
                     "Alice", "u1", date(2026, 7, 18), "休息",
-                    start_time_text="09:00", end_time_text="18:00",
-                    approval_text=f"加班07-18 {start}到07-18 {end}",
+                    start_time_text=start, end_time_text=end,
+                    approval_text="加班07-18 08:00到07-18 19:00",
                 ), [])
                 self.assertEqual(result.approval_checks[0].time_error_minutes, error)
                 self.assertEqual(result.overtime_minutes, expected)
-                self.assertEqual(result.pending_overtime_minutes, 450 - expected)
-                self.assertEqual(bool(result.approval_review_reason), not expected)
+                self.assertEqual(bool(result.approval_review_reason), warn)
+                self.assertEqual(result.reminded_overtime_minutes, expected if warn else 0)
 
-    def test_approval_needs_overlapping_time_and_covers_work_between_endpoints(self):
-        for approval, expected in (
-            ("加班07-18 09:00到07-18 12:00，加班07-18 13:30到07-18 18:00", 450),
-            ("加班07-18 09:00到07-18 11:59，加班07-18 13:30到07-18 18:00", 0),
-            ("加班07-18 09:00到07-18 10:00，加班07-18 17:00到07-18 18:00", 0),
+    def test_clipped_rest_interval_applies_breaks_and_rounding_to_overlap_only(self):
+        config = AppConfig(
+            rest_day=RestDayConfig(approval_difference_tolerance_minutes=0, dinner_break_minutes=30),
+            overtime=OvertimeConfig(rounding_unit_minutes=15),
+        )
+        result = OvertimeRule(config).calculate(DailyAttendance(
+            "Alice", "u1", date(2026, 7, 18), "休息", start_time_text="09:00", end_time_text="18:45",
+            approval_text="加班07-18 13:10到07-18 17:00，加班07-18 16:00到07-18 18:46",
+        ), [])
+        self.assertEqual(result.actual_overtime_minutes, 480)
+        self.assertEqual((result.lunch_break_minutes, result.dinner_break_minutes), (20, 15))
+        self.assertEqual(result.overtime_minutes, 300)
+        self.assertEqual(result.reminded_overtime_minutes, 300)
+
+    def test_multiple_requests_credit_only_the_union_of_covered_work(self):
+        for approval, expected, reminder in (
+            ("加班07-18 09:00到07-18 12:00，加班07-18 13:30到07-18 18:00", 450, False),
+            ("加班07-18 09:00到07-18 11:59，加班07-18 13:30到07-18 18:00", 449, True),
+            ("加班07-18 09:00到07-18 10:00，加班07-18 17:00到07-18 18:00", 120, True),
+            ("加班07-18 09:00到07-18 10:00，加班07-18 10:00到07-18 18:00", 450, False),
+            ("加班07-18 08:30到07-18 08:50，加班07-18 10:00到07-18 18:00", 390, True),
         ):
-            result = OvertimeRule(AppConfig()).calculate(DailyAttendance(
-                "Alice", "u1", date(2026, 7, 18), "休息",
-                start_time_text="09:00", end_time_text="18:00", approval_text=approval,
-            ), [])
-            self.assertEqual(result.overtime_minutes, expected)
+            with self.subTest(approval=approval):
+                result = OvertimeRule(AppConfig()).calculate(DailyAttendance(
+                    "Alice", "u1", date(2026, 7, 18), "休息",
+                    start_time_text="09:00", end_time_text="18:00", approval_text=approval,
+                ), [])
+                self.assertEqual(result.overtime_minutes, expected)
+                self.assertEqual(bool(result.approval_review_reason), reminder)
+                self.assertEqual(result.actual_overtime_minutes, 450)
+
+    def test_no_overlap_credits_actual_time_with_reminder_even_within_tolerance(self):
         config = AppConfig(workday=WorkdayConfig(punch_pair_min_gap_minutes=10))
         result = OvertimeRule(config).calculate(DailyAttendance(
             "Alice", "u1", date(2026, 7, 18), "休息",
             start_time_text="09:00", end_time_text="09:10", approval_text="加班07-18 09:15到07-18 09:25",
         ), [])
-        self.assertEqual(result.pending_overtime_minutes, 10)
+        self.assertEqual(result.overtime_minutes, 10)
         self.assertIn("没有重合", result.approval_review_reason)
+
+    def test_multiday_approval_uses_each_days_punches_once(self):
+        for day, minutes in ((18, 120), (19, 450), (20, 60)):
+            with self.subTest(day=day):
+                result = OvertimeRule(AppConfig()).calculate(DailyAttendance(
+                    "Alice", "u1", date(2026, 7, day), "休息", start_time_text="09:00", end_time_text="18:00",
+                    approval_text="加班07-18 16:00到07-20 10:00",
+                ), [])
+                self.assertEqual(result.overtime_minutes, minutes)
+                self.assertIn("跨多日", result.approval_review_reason)
+                self.assertIsNone(result.approval_overtime_minutes)
+
+    def test_zero_after_clipping_does_not_fall_back_to_the_full_punch_interval(self):
+        for start, end in (("12:00", "13:30"), ("09:10", "09:19")):
+            result = OvertimeRule(AppConfig(overtime=OvertimeConfig(min_overtime_minutes=10))).calculate(
+                DailyAttendance(
+                    "Alice", "u1", date(2026, 7, 18), "休息", start_time_text="09:00", end_time_text="18:00",
+                    approval_text=f"加班07-18 {start}到07-18 {end}",
+                ), [],
+            )
+            self.assertEqual(result.actual_overtime_minutes, 450)
+            self.assertEqual(result.overtime_minutes, 0)
 
     def test_invalid_daily_card_cannot_decide_short_group_direction(self):
         day = DailyAttendance(
@@ -479,7 +523,7 @@ class OvertimeRuleTest(unittest.TestCase):
                 "Alice", "u1", date(2026, 7, 18), "休息", start_time_text="12:00:01", end_time_text=end,
             ), [])
             self.assertEqual(result.actual_overtime_minutes, minutes)
-            self.assertEqual(result.pending_overtime_minutes, minutes)
+            self.assertEqual(result.overtime_minutes, minutes)
 
     def test_rest_day_lunch_only_needs_no_approval(self):
         result = OvertimeRule(AppConfig()).calculate(DailyAttendance(
@@ -514,12 +558,12 @@ class OvertimeRuleTest(unittest.TestCase):
         )
         result = OvertimeRule(AppConfig()).calculate(day, [])
         self.assertEqual(result.overtime_minutes, 60)
-        self.assertEqual(result.pending_overtime_minutes, 0)
+        self.assertEqual(result.reminded_overtime_minutes, 0)
         self.assertIn("重叠 60 分钟", result.leave_review_reason)
         self.assertIn("工资分类未确认", result.leave_review_reason)
         self.assertNotIn("是否可同时计薪", result.leave_review_reason)
 
-    def test_approval_over_tolerance_requires_review_but_keeps_actual_minutes(self):
+    def test_approval_over_tolerance_warns_and_preserves_actual_for_audit(self):
         result = OvertimeRule(AppConfig()).calculate(
             DailyAttendance(
                 "Alice",
@@ -535,11 +579,11 @@ class OvertimeRuleTest(unittest.TestCase):
         )
 
         self.assertEqual(result.actual_overtime_minutes, 351)
-        self.assertEqual(result.pending_overtime_minutes, 351)
-        self.assertEqual(result.overtime_minutes, 0)
+        self.assertEqual(result.reminded_overtime_minutes, 325)
+        self.assertEqual(result.overtime_minutes, 325)
         self.assertEqual(result.approval_overtime_minutes, 450)
         self.assertEqual(result.approval_difference_minutes, 99)
-        self.assertIn("超过 30 分钟容差", result.approval_review_reason)
+        self.assertIn("超过 60 分钟容差", result.approval_review_reason)
 
     def test_workday_overtime_needs_no_approval_when_switch_is_off(self):
         result = OvertimeRule(AppConfig()).calculate(
@@ -561,7 +605,7 @@ class OvertimeRuleTest(unittest.TestCase):
         self.assertIsNone(result.approval_difference_minutes)
         self.assertEqual(result.approval_review_reason, "")
 
-    def test_workday_approval_switch_holds_only_unapproved_overtime(self):
+    def test_workday_switch_warns_but_counts_unapproved_overtime(self):
         config = AppConfig(workday=WorkdayConfig(require_overtime_approval=True))
         result = OvertimeRule(config).calculate(DailyAttendance(
             "Alice", "u1", date(2026, 7, 1), "A 09:30-18:30", start_time_text="20:00", end_time_text="22:00",
@@ -569,28 +613,30 @@ class OvertimeRuleTest(unittest.TestCase):
         ), [])
         self.assertEqual(result.late_minutes, 120)
         self.assertEqual(result.leave_deductible_minutes, 450)
-        self.assertEqual(result.pending_overtime_minutes, 120)
-        self.assertEqual(result.overtime_minutes, 0)
+        self.assertEqual(result.reminded_overtime_minutes, 120)
+        self.assertEqual(result.overtime_minutes, 120)
         self.assertIn("工作日", result.approval_review_reason)
         self.assertIn("未找到", result.approval_review_reason)
 
     def test_workday_approval_uses_personal_flexible_end(self):
         rule = OvertimeRule(AppConfig(workday=WorkdayConfig(require_overtime_approval=True)))
-        for start, credited, pending in (("09:00", 210, 0), ("10:00", 0, 150)):
+        for start, credited, error in (("09:00", 210, 0), ("10:00", 150, 45)):
             with self.subTest(start=start):
                 result = rule.calculate(DailyAttendance(
                     "Alice", "u1", date(2026, 7, 1), "A 09:30-18:30", start_time_text=start, end_time_text="22:00",
                     approval_text="加班07-01 18:15到07-01 22:00",
                 ), [])
                 self.assertEqual(result.overtime_minutes, credited)
-                self.assertEqual(result.pending_overtime_minutes, pending)
+                self.assertEqual(result.approval_checks[0].time_error_minutes, error)
+                self.assertEqual(result.reminded_overtime_minutes, 0)
 
     def test_workday_compares_flexible_end_but_credits_only_after_dinner(self):
         rule = OvertimeRule(AppConfig(workday=WorkdayConfig(require_overtime_approval=True)))
         for start, end, error, expected in (
             ("18:15", "22:00", 0, 195),
-            ("18:45", "22:00", 30, 195),
-            ("18:45", "22:10", 40, 0),
+            ("18:45", "22:00", 0, 195),
+            ("18:45", "22:10", 10, 195),
+            ("19:15", "21:15", 0, 120),
         ):
             with self.subTest(start=start, end=end):
                 result = rule.calculate(DailyAttendance(
@@ -598,10 +644,10 @@ class OvertimeRuleTest(unittest.TestCase):
                     approval_text=f"加班07-01 {start}到07-01 {end}",
                 ), [])
                 self.assertEqual(result.standard_end, datetime(2026, 7, 1, 18, 15))
-                self.assertEqual(result.overtime_start, datetime(2026, 7, 1, 18, 45))
+                self.assertEqual(result.overtime_start.strftime("%H:%M"), max("18:45", start))
                 self.assertEqual(result.approval_checks[0].time_error_minutes, error)
                 self.assertEqual(result.overtime_minutes, expected)
-                self.assertEqual(result.pending_overtime_minutes, 195 - expected)
+                self.assertEqual(result.reminded_overtime_minutes, 0)
 
     def test_workday_approval_uses_actual_evening_and_next_day_cards(self):
         rule = OvertimeRule(AppConfig(workday=WorkdayConfig(require_overtime_approval=True)))
@@ -626,9 +672,9 @@ class OvertimeRuleTest(unittest.TestCase):
             ],
         )
 
-        self.assertEqual(result.pending_overtime_minutes, 240)
-        self.assertEqual(result.overtime_minutes, 0)
-        self.assertFalse(result.has_overtime)
+        self.assertEqual(result.reminded_overtime_minutes, 240)
+        self.assertEqual(result.overtime_minutes, 240)
+        self.assertTrue(result.has_overtime)
         self.assertIn("未找到可解析的加班申请", result.approval_review_reason)
 
     def test_non_workday_dinner_is_not_deducted_by_default(self):
@@ -646,8 +692,8 @@ class OvertimeRuleTest(unittest.TestCase):
         self.assertEqual(result.overtime_type, "节假日")
         self.assertEqual(result.lunch_break_minutes, 90)
         self.assertEqual(result.dinner_break_minutes, 0)
-        self.assertEqual(result.actual_overtime_minutes, 555)
-        self.assertEqual(result.overtime_minutes, 0)
+        self.assertEqual(result.reminded_overtime_minutes, 555)
+        self.assertEqual(result.overtime_minutes, 555)
 
     def test_explicit_holiday_date_overrides_workday_shift(self):
         config = AppConfig(
@@ -664,8 +710,8 @@ class OvertimeRuleTest(unittest.TestCase):
         self.assertEqual(result.overtime_type, "节假日")
         self.assertEqual(result.lunch_break_minutes, 90)
         self.assertEqual(result.dinner_break_minutes, 0)
-        self.assertEqual(result.actual_overtime_minutes, 555)
-        self.assertEqual(result.overtime_minutes, 0)
+        self.assertEqual(result.reminded_overtime_minutes, 555)
+        self.assertEqual(result.overtime_minutes, 555)
 
     def test_incomplete_holiday_record_uses_unified_non_workday_dinner_config(self):
         config = AppConfig(

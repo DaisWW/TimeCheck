@@ -124,7 +124,7 @@ class OvertimeReportWriter:
         friendly_headers = [
             "加班时间（分钟）", "加班时间（小时）",
             "工作日加班时间（分钟）", "休息日加班时间（分钟）", "节假日加班时间（分钟）",
-            "待审核加班时间（分钟）",
+            "其中提醒加班分钟（已计入）",
             "请假时间（分钟）", "请假时间（不扣工资）（分钟）", "请假时间（扣工资）（分钟）",
             "请假重叠时间（分钟）",
             "迟到次数（原始）", "迟到时间（分钟）", "请假抵扣时间（分钟）",
@@ -135,7 +135,7 @@ class OvertimeReportWriter:
             "外出/出差出勤时间（分钟）", "工资分类待确认请假（分钟）",
             "公司放假加班时间（分钟）", "公司放假抵扣迟到时间（分钟）",
         ]
-        headers = legacy_headers[:7] + friendly_headers + legacy_headers[7:]
+        headers = legacy_headers[:7] + friendly_headers + legacy_headers[7:] + ["待审核加班时间（分钟）"]
         sheet.append(headers)
 
         # Keep the first occurrence when a friendly field intentionally mirrors
@@ -152,10 +152,10 @@ class OvertimeReportWriter:
             cells = _append_row(sheet, output_row)
             if output_row[header_index["漏卡天数"]]:
                 _mark_row(cells, RED_FILL, RED_FONT)
-            elif output_row[header_index["待审核天数"]]:
+            elif output_row[header_index["待审核天数"]] or output_row[header_index["其中提醒加班分钟（已计入）"]]:
                 _mark_cells(
                     cells,
-                    {header_index["统计状态"], header_index["待审核天数"]},
+                    {header_index["统计状态"], header_index["待审核天数"], header_index["其中提醒加班分钟（已计入）"]},
                     AMBER_FILL,
                     AMBER_FONT,
                 )
@@ -243,10 +243,7 @@ class OvertimeReportWriter:
                     YELLOW_FILL,
                     None,
                 )
-            elif (
-                "待审核" in str(values[header_index["异常状态"]])
-                or "待审核" in str(values[header_index["统计状态"]])
-            ):
+            elif day and day.review_reason:
                 _mark_cells(
                     cells,
                     {header_index["异常状态"], header_index["统计状态"]},
@@ -289,15 +286,15 @@ class OvertimeReportWriter:
         ])
         for (name, user_id), days in grouped.items():
             blocking_issue_count = sum(issue.blocks_summary for issue in issues_by_employee.get((name, user_id), ()))
-            items, supplement_count, review_count = _summary_items(days)
+            items, supplement_count, review_count, reminders = _summary_items(days)
             minutes = sum(item.overtime_minutes for item in items)
             row = [
-                name, user_id, summary_status(blocking_issue_count, supplement_count, review_count),
+                name, user_id, summary_status(blocking_issue_count, supplement_count, review_count, reminders=reminders),
                 blocking_issue_count, supplement_count, review_count, sum(item.has_overtime for item in items),
                 minutes, round(minutes / 60, 2), sum(item.late_minutes > 0 for item in items),
                 sum(item.late_minutes for item in items), sum(item.late_leave_exempt_minutes for item in items),
                 sum(item.late_grace_minutes for item in items), sum(item.late_chargeable_minutes for item in items),
-                sum(item.pending_overtime_minutes for item in items),
+                0,  # 旧版待审核加班列保留为零，防止旧脚本重复相加。
             ]
             cells = _append_row(sheet, row)
             if supplement_count:
@@ -322,9 +319,9 @@ class OvertimeReportWriter:
         for work_date, daily_records in groupby(days, key=lambda day: day.result.work_date):
             issue_count = issues_by_date[work_date]
             blocking = blocking_by_date[work_date]
-            items, supplement, reviews = _summary_items(daily_records)
+            items, supplement, reviews, reminders = _summary_items(daily_records)
             minutes = sum(item.overtime_minutes for item in items)
-            status = summary_status(blocking, supplement, reviews, issue_count)
+            status = summary_status(blocking, supplement, reviews, issue_count, reminders=reminders)
             cells = _append_row(sheet, [
                 work_date, status, issue_count, blocking, supplement, reviews,
                 sum(item.has_overtime for item in items), minutes, round(minutes / 60, 2),
@@ -337,12 +334,12 @@ class OvertimeReportWriter:
                 sum(item.late_chargeable_minutes for item in items),
                 sum(item.company_holiday_overtime_minutes for item in items),
                 sum(item.late_company_holiday_exempt_minutes for item in items),
-                sum(item.pending_overtime_minutes for item in items),
+                0,  # 旧版待审核加班列保留为零，防止旧脚本重复相加。
             ])
             if supplement:
                 _mark_row(cells, RED_FILL, RED_FONT)
-            elif reviews:
-                _mark_cells(cells, {1, 4}, AMBER_FILL, AMBER_FONT)
+            elif reviews or reminders:
+                _mark_cells(cells, {1, 5} if reviews else {1}, AMBER_FILL, AMBER_FONT)
             elif issue_count:
                 _mark_cells(cells, {1, 2}, YELLOW_FILL, None)
         _style_header(sheet)
@@ -369,9 +366,10 @@ class OvertimeReportWriter:
 
     def _write_approval_reviews(self, sheet, days: list[ReviewedDay]) -> None:
         sheet.append([
-            "姓名", "UserId", "日期", "加班类型", "审核类型", "实际首个打卡", "实际最后打卡",
+            "姓名", "UserId", "日期", "加班类型", "审核类型", "当日已计入加班分钟",
+            "其中提醒加班分钟（已计入）", "审核原因", "实际首个打卡", "实际最后打卡",
             "实际加班分钟", "请假有效分钟", "请假重叠分钟", "审批加班分钟", "差异(分钟)",
-            "起止合计容差(分钟)", "关联审批单", "审核原因", "需通知HR",
+            "起止合计容差(分钟)", "关联审批单", "需通知HR",
             "公司放假时段", "公司放假加班分钟", "审批核对范围", "审批核对实际分钟",
             "待审核加班分钟", "起止误差合计(分钟)",
         ])
@@ -380,7 +378,6 @@ class OvertimeReportWriter:
             if not day.review_reason:
                 continue
             result = day.result
-            company_minutes = result.company_holiday_overtime_minutes + result.pending_company_holiday_minutes
             checks = result.approval_checks
             errors = [c for c in checks if c.time_error_minutes is not None]
             if len(checks) > 1:
@@ -389,15 +386,15 @@ class OvertimeReportWriter:
                 error_text = errors[0].time_error_minutes if errors else None
             cells = _append_row(sheet, [
                 result.employee_name, result.user_id, result.work_date, result.overtime_type,
-                review_type(result), fmt_dt(result.first_clock_in), fmt_dt(result.last_clock_out),
+                review_type(result), result.overtime_minutes, result.reminded_overtime_minutes, day.review_reason,
+                fmt_dt(result.first_clock_in), fmt_dt(result.last_clock_out),
                 result.actual_overtime_minutes, result.leave_work_minutes, result.leave_overlap_minutes,
                 result.approval_overtime_minutes, result.approval_difference_minutes,
                 self._config.rest_day.approval_difference_tolerance_minutes, result.approval_text,
-                day.review_reason, "是",
-                result.company_holiday_period, company_minutes,
+                "是", result.company_holiday_period, result.company_holiday_overtime_minutes,
                 "、".join(c.scope for c in checks) or "无须核对加班",
                 sum(c.actual_minutes for c in checks),
-                result.pending_overtime_minutes, error_text,
+                0, error_text,
             ])
             _mark_row(cells, AMBER_FILL, AMBER_FONT)
             review_count += 1
@@ -457,7 +454,7 @@ class OvertimeReportWriter:
             ("输出文件", str(output_path)),
             ("输入待人工确认总条数", len(input_issues)),
             ("其中阻断自动汇总条数", sum(issue.blocks_summary for issue in input_issues)),
-            ("异常处理", "HR 在钉钉修正后重新导出。本工具只统计本次导出，不修改审批状态。"),
+            ("异常处理", "加班提醒已计入汇总，核对无误直接采用，无需另加。源数据有误时修正后重新导出。工具不修改审批状态。"),
             ("输出结构", "总览 → 每位员工整月明细 → 待补卡/待审核/待人工确认/异常/配置"),
             ("弹性上班开始", workday.flex_start_begin.strftime("%H:%M")),
             ("弹性上班结束", workday.flex_start_end.strftime("%H:%M")),
@@ -485,7 +482,8 @@ class OvertimeReportWriter:
                 f"{(datetime.combine(date.min, rest_day.fixed_lunch_start) + timedelta(minutes=rest_day.fixed_lunch_minutes)):%H:%M}",
             ),
             ("审批起止误差合计容差(分钟)", rest_day.approval_difference_tolerance_minutes),
-            ("待审核加班", "起止时间绝对误差合计超限、缺申请、时段无重合或分段申请有工作空档时，相关加班不计入。"),
+            ("加班审批计时", "按申请和有效打卡的重合部分计入，多段申请去重，工作空档不计。仅晚到和早走计入误差。"),
+            ("加班提醒", "超容差、分段有工作空档或跨多日时，重合部分照计。缺申请或完全错开时按成对有效打卡计算。详见待审核清单。"),
             ("非工作日晚餐时段起点", rest_day.dinner_break_start.strftime("%H:%M")),
             ("非工作日晚餐扣除分钟", rest_day.dinner_break_minutes),
             ("额外节假日日期", "、".join(item.isoformat() for item in rest_day.holiday_dates)),
@@ -542,20 +540,21 @@ def _unique_sheet_name(name: str, used: set[str], index: int) -> str:
     return candidate
 
 
-def _summary_items(days: Iterable[ReviewedDay]) -> tuple[list[OvertimeResult], int, int]:
+def _summary_items(days: Iterable[ReviewedDay]) -> tuple[list[OvertimeResult], int, int, int]:
     results = []
-    supplements = reviews = 0
+    supplements = reviews = reminders = 0
     for day in days:
         results.append(day.result)
         supplements += day.supplement is not None
-        reviews += bool(day.review_reason)
-    return results, supplements, reviews
+        reviews += bool(day.result.leave_review_reason)
+        reminders += day.result.reminded_overtime_minutes
+    return results, supplements, reviews, reminders
 
 
 def _overview_row(
     days: list[ReviewedDay], input_issues: list[InputIssue], period_text: str, leave_types: list[str],
 ) -> list[object]:
-    items, supplement_count, review_count = _summary_items(days)
+    items, supplement_count, review_count, reminders = _summary_items(days)
     all_issue_count = len(input_issues)
     blocking_issue_count = sum(issue.blocks_summary for issue in input_issues)
     minutes = sum(item.overtime_minutes for item in items)
@@ -570,7 +569,6 @@ def _overview_row(
         sum(item.workday_overtime_minutes for item in items),
         sum(item.rest_day_overtime_minutes for item in items),
         sum(item.overtime_minutes for item in items if item.overtime_type == "节假日"),
-        sum(item.pending_overtime_minutes for item in items),
     ]
     leave = [
         sum(item.leave_non_deductible_minutes for item in items),
@@ -590,19 +588,19 @@ def _overview_row(
     ]
     return [
         items[0].employee_name, items[0].user_id, period_text,
-        summary_status(blocking_issue_count, supplement_count, review_count, all_issue_count),
+        summary_status(blocking_issue_count, supplement_count, review_count, all_issue_count, reminders=reminders),
         sum(item.overtime_type != "未排班" for item in items), sum(item.punch_pair_complete for item in items),
         sum(item.has_overtime for item in items),
-        *overtime, effective_leave, *leave, *lateness, *charges,
+        *overtime, reminders, effective_leave, *leave, *lateness, *charges,
         sum(item.approval_difference_minutes or 0 for item in items),
         review_count, supplement_count, *issues,
         sum(item.business_attendance_minutes for item in items),
         sum(item.leave_unclassified_minutes for item in items),
         sum(item.company_holiday_overtime_minutes for item in items),
         sum(item.late_company_holiday_exempt_minutes for item in items),
-        *overtime, supplement_count, sum(item.approved_leave_minutes for item in items), effective_leave,
+        *overtime, 0, supplement_count, sum(item.approved_leave_minutes for item in items), effective_leave,
         *type_minutes.values(), other_leave, *leave, *lateness, sum(item.late_minutes for item in items),
-        *charges, review_count, *issues,
+        *charges, review_count, *issues, 0,
     ]
 
 
@@ -746,7 +744,7 @@ def _finish_sheet(sheet) -> None:
     styles = {}
     for row in sheet.iter_rows(min_row=2, max_row=max_row, max_col=max_column):
         for cell in row:
-            wrap_text = isinstance(cell.value, str) and len(cell.value) > 24
+            wrap_text = isinstance(cell.value, str) and (len(cell.value) > 24 or sheet.title == "待审核清单")
             number_format = number_formats.get(cell.column)
             key = (tuple(cell._style) if cell.has_style else None, wrap_text, number_format)
             if key not in styles:
@@ -762,10 +760,14 @@ def _finish_sheet(sheet) -> None:
     for header_cell in headers:
         column_letter = get_column_letter(header_cell.column)
         header = str(header_cell.value)
+        if header in {"待审核加班分钟", "待审核加班时间（分钟）"}:
+            sheet.column_dimensions[column_letter].hidden = True
         if header in {"关联审批单", "加班计算说明", "计算说明", "备注", "问题", "对统计的影响", "建议处理", "审核原因"}:
             width = 34
         elif "状态" in header or header in {"统计期间", "异常状态", "请假类型", "漏卡", "人工确认状态"}:
             width = 20
+        elif header in {"当日已计入加班分钟", "其中提醒加班分钟（已计入）", "审核类型"}:
+            width = 21
         elif header == "UserId":
             width = 24
         elif "分钟" in header or "次数" in header or "天数" in header or "记录数" in header:

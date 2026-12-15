@@ -29,7 +29,7 @@
   "rest_day": {
     "fixed_lunch_start": "12:00:00",
     "fixed_lunch_minutes": 90,
-    "approval_difference_tolerance_minutes": 30,
+    "approval_difference_tolerance_minutes": 60,
     "holiday_dates": [],
     "dinner_break_start": "18:30:00",
     "dinner_break_minutes": 0

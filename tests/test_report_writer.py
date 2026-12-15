@@ -5,7 +5,7 @@ import unittest
 
 from openpyxl import Workbook, load_workbook
 
-from attendance_analyzer.config import AppConfig, LeaveConfig, RestDayConfig
+from attendance_analyzer.config import AppConfig, LeaveConfig, RestDayConfig, WorkdayConfig
 from attendance_analyzer.models import DailyAttendance, InputIssue, OvertimeResult, PunchRecord
 from attendance_analyzer.rules import OvertimeRule
 from attendance_analyzer.report_review import supplement_punch_issue
@@ -262,11 +262,11 @@ class OvertimeReportWriterTest(unittest.TestCase):
             finally:
                 workbook.close()
 
-    def test_pending_overtime_excluded_from_all_summary_counts_and_minutes(self):
+    def test_no_overlap_credits_actual_minutes_once_in_all_summaries(self):
         config = AppConfig()
         result = OvertimeRule(config).calculate(DailyAttendance(
             "Alice", "u1", date(2026, 9, 26), "休息", start_time_text="10:17", end_time_text="19:30",
-            approval_text="加班09-26 10:00到09-26 19:00",
+            approval_text="加班09-26 08:00到09-26 09:00",
         ), [])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "result.xlsx"
@@ -279,14 +279,68 @@ class OvertimeReportWriterTest(unittest.TestCase):
                     ("每日汇总", "加班人数", "加班分钟", "待审核加班分钟"),
                 ):
                     row = dict(zip(*workbook[sheet].values))
-                    self.assertEqual((row[count], row[credited], row[pending]), (0, 0, 463))
+                    self.assertEqual((row[count], row[credited], row[pending]), (1, 463, 0))
                 review = dict(zip(*workbook["待审核清单"].values))
-                self.assertEqual(review["起止误差合计(分钟)"], 47)
+                self.assertIn("没有重合", review["审核原因"])
                 self.assertEqual(review["实际加班分钟"], 463)
-                self.assertEqual(review["待审核加班分钟"], 463)
+                self.assertEqual(review["待审核加班分钟"], 0)
+                self.assertEqual(review["当日已计入加班分钟"], 463)
+                self.assertIn("按实际打卡", review["审核原因"])
                 self.assertNotIn("HR加班审核", review)
                 self.assertEqual(dict(zip(*workbook["总览"].values))["人工确认状态"], "无")
-                self.assertEqual(dict(zip(*workbook["加班明细"].values))["计入加班分钟"], 0)
+                self.assertEqual(dict(zip(*workbook["加班明细"].values))["计入加班分钟"], 463)
+            finally:
+                workbook.close()
+
+    def test_overtime_warning_is_visible_without_blocking_summary_or_pending_review(self):
+        config = AppConfig()
+        result = OvertimeRule(config).calculate(DailyAttendance(
+            "Alice", "u1", date(2026, 11, 29), "休息", start_time_text="08:19", end_time_text="20:47",
+            approval_text="加班11-29 08:00到11-29 22:00",
+        ), [])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.xlsx"
+            OvertimeReportWriter(config).write(path, [result])
+            workbook = load_workbook(path, data_only=True)
+            try:
+                overview = dict(zip(*workbook["总览"].values))
+                self.assertEqual(overview["加班时间（分钟）"], 658)
+                self.assertEqual(overview["待审核加班时间（分钟）"], 0)
+                self.assertEqual(overview["待审核天数"], 0)
+                self.assertEqual(overview["异常天数"], 1)
+                self.assertEqual(overview["其中提醒加班分钟（已计入）"], 658)
+                self.assertIn("有效", overview["统计状态"])
+                review = dict(zip(*workbook["待审核清单"].values))
+                self.assertEqual(review["其中提醒加班分钟（已计入）"], 658)
+                self.assertEqual(review["起止误差合计(分钟)"], 92)
+                self.assertIn("已计入", review["审核类型"])
+                self.assertIn("提醒", dict(zip(*workbook["Alice"].values))["审批核对状态"])
+                detail = dict(zip(*workbook["异常数据"].values))["说明"]
+                for part in ("晚到 19", "早走 73", "合计 92", "已计入 658"):
+                    self.assertIn(part, detail)
+            finally:
+                workbook.close()
+
+    def test_leave_review_and_overtime_reminder_share_one_row_without_deferring_overtime(self):
+        config = AppConfig(workday=WorkdayConfig(require_overtime_approval=True))
+        result = OvertimeRule(config).calculate(DailyAttendance(
+            "Alice", "u1", date(2026, 11, 23), "A 09:30-18:30", start_time_text="09:30", end_time_text="20:00",
+            approval_text="病假11-23 10:00到11-23 11:00",
+        ), [])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.xlsx"
+            OvertimeReportWriter(config).write(path, [result])
+            workbook = load_workbook(path, data_only=True)
+            try:
+                self.assertEqual(workbook["待审核清单"].max_row, 2)
+                review = dict(zip(*workbook["待审核清单"].values))
+                self.assertIn("请假工资分类", review["审核类型"])
+                self.assertIn("加班提醒", review["审核类型"])
+                self.assertEqual(review["当日已计入加班分钟"], 60)
+                overview = dict(zip(*workbook["总览"].values))
+                self.assertEqual(overview["待审核天数"], 1)
+                self.assertEqual(overview["工资分类待确认请假（分钟）"], 60)
+                self.assertEqual(overview["加班时间（分钟）"], 60)
             finally:
                 workbook.close()
 

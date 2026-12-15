@@ -86,10 +86,15 @@ class AttendanceData:
     input_issues: list[InputIssue] = field(default_factory=list)
 
 
+TimeWindow = tuple[datetime, datetime]
+
+
 @dataclass(frozen=True)
 class OvertimeApprovalCheck:
     scope: str
     actual_minutes: int
+    credited_minutes: int
+    windows: tuple[TimeWindow, ...]
     approval_minutes: int | None = None
     time_error_minutes: float | None = None
     reason: str = ""
@@ -153,8 +158,6 @@ class OvertimeResult:
     company_holiday_overtime_end: datetime | None = None
     late_company_holiday_exempt_minutes: int = 0
     required_work_minutes: int | None = None
-    pending_overtime_minutes: int = 0
-    pending_company_holiday_minutes: int = 0
     source_row: int = 0
     notes: list[str] = field(default_factory=list)
 
@@ -173,11 +176,18 @@ class OvertimeResult:
 
     @property
     def approval_review_reason(self) -> str:
-        return "；".join(f"{c.scope}，{c.reason}" for c in self.approval_checks if c.reason)
+        return "；".join(
+            f"{c.scope}，{c.reason}，已计入 {c.credited_minutes} 分钟" for c in self.approval_checks if c.reason
+        )
+
+    @property
+    def reminded_overtime_minutes(self) -> int:
+        return sum(c.credited_minutes for c in self.approval_checks if c.reason)
 
     @property
     def actual_overtime_minutes(self) -> int:
-        return self.overtime_minutes + self.pending_overtime_minutes
+        # 还原审批裁切前的实际加班，含无需审批的时段。
+        return self.overtime_minutes + sum(c.actual_minutes - c.credited_minutes for c in self.approval_checks)
 
     @property
     def overtime_hours(self) -> float:

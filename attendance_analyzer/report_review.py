@@ -21,14 +21,16 @@ class ReviewedDay:
     explanation: str
 
 
-def summary_status(blocking: int, supplements: int, reviews: int, issues: int = 0) -> str:
+def summary_status(blocking: int, supplements: int, reviews: int, issues: int = 0, *, reminders: int = 0) -> str:
     if blocking:
         return "待人工确认，汇总未生效"
     if supplements:
         return "待补卡，缺卡日不计加班"
     if reviews:
         return "待审核"
-    return "有效（有待确认项）" if issues else "有效"
+    if issues:
+        return "有效（有待确认项）"
+    return "有效（加班提醒）" if reminders else "有效"
 
 
 def review_day(result: OvertimeResult, config: AppConfig) -> ReviewedDay:
@@ -49,8 +51,8 @@ def review_day(result: OvertimeResult, config: AppConfig) -> ReviewedDay:
         anomalies.append(("原始记录全部无效", "原始记录存在打卡流水，但都被无效打卡规则排除。"))
     approval_reason = result.approval_review_reason
     if approval_reason:
-        approval_status = "待审核"
-        anomalies.append(("审批与实际打卡待审核", approval_reason))
+        approval_status = "加班提醒（已计入）"
+        anomalies.append(("加班提醒（已计入）", approval_reason))
     else:
         approval_status = "已核对" if result.approval_checks else ""
     if result.leave_review_reason:
@@ -67,7 +69,7 @@ def review_day(result: OvertimeResult, config: AppConfig) -> ReviewedDay:
         anomalies=tuple(anomalies),
         approval_status=approval_status,
         review_reason=review_reason,
-        status=_calculation_status(result, config, missing=bool(supplement), pending=bool(review_reason)),
+        status=_calculation_status(result, config, missing=bool(supplement), reminder=bool(approval_reason)),
         explanation=_calculation_text(result),
     )
 
@@ -101,15 +103,15 @@ def supplement_punch_issue(result: OvertimeResult, config: AppConfig) -> tuple[s
     return missing_type, "缺少成对有效打卡，当天加班不计入，补卡后需重新统计。"
 
 
-def _calculation_status(result: OvertimeResult, config: AppConfig, *, missing: bool, pending: bool) -> str:
+def _calculation_status(result: OvertimeResult, config: AppConfig, *, missing: bool, reminder: bool) -> str:
     if result.overtime_type == "未排班":
         return "未排班，跳过"
     if missing:
         return "待补卡，加班未计入"
-    if result.pending_overtime_minutes and result.overtime_minutes:
-        return f"部分加班待审核，已计入 {result.overtime_minutes} 分钟"
-    if pending:
-        return "待审核，该笔加班未计入" if result.pending_overtime_minutes else "待审核"
+    if result.leave_review_reason:
+        return "请假待审核，加班已计入" if result.has_overtime else "请假待审核"
+    if reminder:
+        return "有效（加班提醒）"
     if result.overtime_type != "工作日" and not config.workday.count_non_workday_overtime:
         return "休息日未统计"
     if result.company_holiday_period == "全天" and not result.has_attendance_signal:
@@ -122,7 +124,7 @@ def _calculation_status(result: OvertimeResult, config: AppConfig, *, missing: b
 def review_type(result: OvertimeResult) -> str:
     types: list[str] = []
     if result.approval_review_reason:
-        types.append("加班审批差异")
+        types.append("加班提醒（已计入）")
     if result.leave_review_reason:
         if result.business_leave_overlap_minutes:
             types.append("请假与外出/出差重叠")
@@ -134,11 +136,14 @@ def review_type(result: OvertimeResult) -> str:
 
 
 def _calculation_text(result: OvertimeResult) -> str:
-    leave_text = _leave_calculation_text(result)
-    if result.pending_overtime_minutes:
-        leave_text += f"；另有 {result.pending_overtime_minutes} 分钟加班待审核，未计入"
+    details = _leave_calculation_text(result)
+    for check in result.approval_checks:
+        intervals = "、".join(f"{fmt_time(a)}–{fmt_time(b)}" for a, b in check.windows)
+        details += f"；{check.scope}计时区间 {intervals}"
+        if check.reason:
+            details += f"（{check.reason}）"
     if result.business_attendance_minutes:
-        leave_text += f"；外出/出差按审批区间扣午休计出勤 {result.business_attendance_minutes} 分钟"
+        details += f"；外出/出差按审批区间扣午休计出勤 {result.business_attendance_minutes} 分钟"
     if result.company_holiday_period == "全天" and not result.has_attendance_signal:
         return "公司全天放假，免考勤，不计迟到或请假；无实际加班。"
     if result.company_holiday_period and result.overtime_type == "工作日":
@@ -147,23 +152,23 @@ def _calculation_text(result: OvertimeResult) -> str:
             f"标准下班 {fmt_time(result.standard_end)}；公司放假时段按休息日计 {result.company_holiday_overtime_minutes} 分钟"
             f"（{fmt_time(result.company_holiday_overtime_start)}至{fmt_time(result.company_holiday_overtime_end)}），"
             f"工作日加班另计 {result.workday_overtime_minutes} 分钟；合计 {result.overtime_minutes} 分钟；"
-            f"公司放假抵扣迟到 {result.late_company_holiday_exempt_minutes} 分钟，规则后迟到 {result.late_minutes} 分钟{leave_text}。"
+            f"公司放假抵扣迟到 {result.late_company_holiday_exempt_minutes} 分钟，规则后迟到 {result.late_minutes} 分钟{details}。"
         )
     if result.overtime_type != "工作日" and result.first_clock_in and result.last_clock_out:
         deduction = f"固定午休扣除 {result.lunch_break_minutes} 分钟"
         if result.dinner_break_minutes:
             deduction += f"，晚餐扣除 {result.dinner_break_minutes} 分钟"
-        return f"{result.overtime_type}首个有效打卡 {fmt_time(result.first_clock_in)}，最后有效打卡 {fmt_time(result.last_clock_out)}；{deduction}；计入 {result.overtime_minutes} 分钟{leave_text}。"
+        return f"{result.overtime_type}首个有效打卡 {fmt_time(result.first_clock_in)}，最后有效打卡 {fmt_time(result.last_clock_out)}；{deduction}；计入 {result.overtime_minutes} 分钟{details}。"
     late_text = ""
     if result.late_minutes:
         late_text = f"；规则后迟到 {result.late_minutes} 分钟，宽限 {result.late_grace_minutes} 分钟，扣工资 {result.late_chargeable_minutes} 分钟"
     if result.first_clock_in is None or result.last_clock_out is None or result.standard_end is None:
         notes = "；".join(result.notes) or "缺少有效上下班打卡"
-        return f"未计算加班，{notes}{late_text}{leave_text}。"
+        return f"未计算加班，{notes}{late_text}{details}。"
     if result.first_clock_in.date() > result.work_date:
-        return f"次日 {fmt_time(result.first_clock_in)} 至 {fmt_time(result.last_clock_out)} 按实际间隔计算，归属原考勤日，不判迟到，计入加班 {result.overtime_minutes} 分钟{leave_text}。"
+        return f"次日 {fmt_time(result.first_clock_in)} 至 {fmt_time(result.last_clock_out)} 归属原考勤日，不判迟到，计入加班 {result.overtime_minutes} 分钟{details}。"
     scheduled_start = result.standard_end + timedelta(minutes=result.dinner_break_minutes)
-    return f"首个有效打卡 {fmt_time(result.first_clock_in)}，弹性下班 {fmt_time(result.standard_end)}，晚餐 {result.dinner_break_minutes} 分钟，规定起算 {fmt_time(scheduled_start)}，实际起算 {fmt_time(result.overtime_start)}，最后有效打卡 {fmt_time(result.last_clock_out)}，计入 {result.overtime_minutes} 分钟{late_text}{leave_text}。"
+    return f"首个有效打卡 {fmt_time(result.first_clock_in)}，弹性下班 {fmt_time(result.standard_end)}，晚餐 {result.dinner_break_minutes} 分钟，规定起算 {fmt_time(scheduled_start)}，实际起算 {fmt_time(result.overtime_start)}，最后有效打卡 {fmt_time(result.last_clock_out)}，计入 {result.overtime_minutes} 分钟{late_text}{details}。"
 
 
 def _leave_calculation_text(result: OvertimeResult) -> str:
