@@ -179,6 +179,19 @@ class OvertimeReportWriterTest(unittest.TestCase):
         self.assertFalse(result.leave_review_reason)
         self.assertIsNone(supplement_punch_issue(result, config))
 
+    def test_short_punches_require_a_supplement_only_for_uncovered_work_time(self):
+        config = AppConfig()
+        for end, missing in (("18:00", False), ("17:59", True)):
+            with self.subTest(end=end):
+                result = OvertimeRule(config).calculate(DailyAttendance(
+                    "Alice", "u1", date(2026, 7, 17), "A 09:30-18:30",
+                    approval_text=f"病假07-17 09:00到07-17 {end}",
+                    start_time_text="09:30", end_time_text="09:45",
+                ), [])
+                self.assertTrue(result.short_punch_group)
+                self.assertEqual(result.overtime_minutes, 0)
+                self.assertEqual(supplement_punch_issue(result, config) is not None, missing)
+
     def test_missing_punch_creates_notification_without_discarding_lateness(self):
         result = _result(
             date(2026, 5, 6),

@@ -80,6 +80,8 @@ def _has_approved_non_punch_reason(result: OvertimeResult, config: AppConfig) ->
 
 
 def supplement_punch_issue(result: OvertimeResult, config: AppConfig) -> tuple[str, str] | None:
+    if result.punch_pair_complete or _has_approved_non_punch_reason(result, config):
+        return None
     if result.short_punch_group:
         missing = {"上班": "下班打卡", "下班": "上班打卡", "不明": "上班和下班打卡"}
         direction = "方向不明" if result.single_punch_direction == "不明" else f"仅有{result.single_punch_direction}卡"
@@ -87,8 +89,6 @@ def supplement_punch_issue(result: OvertimeResult, config: AppConfig) -> tuple[s
             f"打卡间隔不足 {config.workday.punch_pair_min_gap_minutes} 分钟，"
             f"{direction}，请核对后补卡。"
         )
-    if result.punch_pair_complete or _has_approved_non_punch_reason(result, config):
-        return None
     if not result.shift.strip() or (result.overtime_type != "工作日" and not result.has_attendance_signal):
         return None
     direction = result.single_punch_direction
