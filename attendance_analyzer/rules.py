@@ -123,9 +123,7 @@ class OvertimeRule:
             valid_raw_punch_count=valid_count, additional_punch_count=additional,
             used_daily_fallback=used_daily, punch_pair_complete=complete,
             single_punch_direction=direction, short_punch_group=short_group,
-            approved_supplement_times=tuple(
-                p.occurred_at.replace(second=0, microsecond=0) for p in punches if p.result == "补卡审批通过"
-            ),
+            review_punches=tuple(punches) if day.approvals.issues or valid_count < len(raw) else (),
             overtime_type=schedule.day_type, dinner_break_minutes=schedule.dinner_minutes,
             standard_end=None, overtime_start=None, overtime_end=None, raw_overtime_minutes=0, overtime_minutes=0,
             required_work_minutes=schedule.required_minutes,

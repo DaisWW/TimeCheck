@@ -451,6 +451,68 @@ class InputIssueResolutionTest(unittest.TestCase):
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].raw_value, "打卡无效:位置异常")
 
+    def test_duplicate_invalid_punch_requires_same_minute_and_complete_pair(self):
+        for stamp, complete, resolved in (
+            ("2026-08-03 09:30:59", True, True),
+            ("2026-08-03 09:31", True, False),
+            ("2026-08-04 09:30", True, False),
+            ("2026-08-03 09:30", False, False),
+        ):
+            with self.subTest(stamp=stamp, complete=complete):
+                workbook = valid_workbook()
+                raw = workbook["原始记录"]
+                raw.append(["Alice", "u1", "26-08-03", stamp, "打卡无效:已经打过卡了，上班时间以最早打卡时间为准"])
+                if not complete:
+                    raw.delete_rows(5)
+                    workbook["每日统计"]["G5"] = None
+                results, issues = self.analyze(workbook)
+                self.assertEqual(len(issues), 0 if resolved else 1)
+                self.assertEqual(results[0].overtime_minutes, 60 if complete else 0)
+                if resolved:
+                    self.assertIn("重复", "；".join(results[0].notes))
+                    self.assertIn("原始记录第 6 行", "；".join(results[0].notes))
+
+    def test_leave_punch_matches_only_its_point_request_without_claiming_approval(self):
+        workbook = valid_workbook()
+        daily, raw = workbook["每日统计"], workbook["原始记录"]
+        daily["E5"], daily["F5"] = "13:30", "请假"
+        raw["D4"], raw["E4"] = "2026-08-03 13:30:59", "请假"
+        daily["I5"] = (
+            "事假08-03 10:00到08-03 12:00，补卡申请08-03 13:30到08-03 13:30，"
+            "补卡申请08-03 13:31到08-03 13:31"
+        )
+        results, issues = self.analyze(workbook)
+        day = results[0]
+        self.assertEqual(len(issues), 1)
+        self.assertIn("13:31", issues[0].message)
+        self.assertNotIn("13:30", issues[0].message)
+        note = "；".join(day.notes)
+        self.assertIn("补卡时间已匹配", note)
+        self.assertIn("13:30", note)
+        self.assertNotIn("审批通过", note)
+        self.assertEqual(day.start_result, "请假")
+        self.assertEqual((day.leave_deductible_minutes, day.late_minutes, day.overtime_minutes), (120, 0, 30))
+
+    def test_leave_punch_needs_effective_leave_and_selected_card_pair(self):
+        for approval, raw_status, complete in (
+            ("", "请假", True),
+            ("事假08-03 12:00到08-03 13:30", "请假", True),
+            ("外出08-03 10:00到08-03 12:00", "请假", True),
+            ("事假08-03 10:00到08-03 12:00", "正常", True),
+            ("事假08-03 10:00到08-03 12:00", "请假", False),
+        ):
+            with self.subTest(approval=approval, raw_status=raw_status, complete=complete):
+                workbook = valid_workbook()
+                daily, raw = workbook["每日统计"], workbook["原始记录"]
+                daily["F5"], raw["E4"] = "请假", raw_status
+                daily["I5"] = "，".join(filter(None, (approval, "补卡申请08-03 09:30到08-03 09:30")))
+                if not complete:
+                    daily["G5"] = None
+                    raw.delete_rows(5)
+                results, issues = self.analyze(workbook)
+                self.assertEqual(len(issues), 1)
+                self.assertNotIn("补卡时间已匹配", "；".join(results[0].notes))
+
     def test_approved_supplement_matching_the_selected_card_is_resolved(self):
         for raw_time in ("2026-08-03 20:00", "2026-08-03 20:00:59"):
             with self.subTest(raw_time=raw_time):

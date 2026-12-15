@@ -22,6 +22,10 @@ class PunchRecord:
     source_row: int
     direction: str = ""
 
+    @property
+    def minute(self) -> datetime:
+        return self.occurred_at.replace(second=0, microsecond=0)
+
 
 @dataclass(frozen=True)
 class DailyAttendance:
@@ -126,7 +130,7 @@ class OvertimeResult:
     punch_pair_complete: bool = False
     single_punch_direction: str = ""
     short_punch_group: bool = False
-    approved_supplement_times: tuple[datetime, ...] = ()
+    review_punches: tuple[PunchRecord, ...] = ()
     overtime_type: str = "工作日"
     lunch_break_minutes: int = 0
     approval_checks: tuple[OvertimeApprovalCheck, ...] = ()
