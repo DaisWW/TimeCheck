@@ -451,6 +451,15 @@ class InputIssueResolutionTest(unittest.TestCase):
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].raw_value, "打卡无效:位置异常")
 
+    def test_duplicate_with_an_additional_invalid_reason_stays_pending(self):
+        workbook = valid_workbook()
+        raw = workbook["原始记录"]
+        for reason in ("已经打过卡了", "已经打过卡了,下班时间以最晚打卡时间为准", "已经打过卡了，位置异常"):
+            raw.append(["Alice", "u1", "26-08-03", "2026-08-03 20:00:04", f"打卡无效：{reason}"])
+        results, issues = self.analyze(workbook)
+        self.assertEqual([issue.source_row for issue in issues], [8])
+        self.assertIn("原始记录第 6、7 行", "；".join(results[0].notes))
+
     def test_duplicate_invalid_punch_requires_same_minute_and_complete_pair(self):
         for stamp, complete, resolved in (
             ("2026-08-03 09:30:59", True, True),
@@ -563,15 +572,24 @@ class InputIssueResolutionTest(unittest.TestCase):
                 self.assertEqual(len(issues), 0 if use_fallback else 1)
 
     def test_fallback_for_one_card_does_not_override_the_other_raw_result(self):
-        workbook = valid_workbook()
-        workbook["原始记录"].delete_rows(5)
-        workbook["每日统计"]["F5"] = "补卡审批通过"
-        workbook["每日统计"]["I5"] = "补卡申请08-03 09:30到08-03 09:30"
-        results, issues = self.analyze(workbook)
-        self.assertTrue(results[0].used_daily_fallback)
-        self.assertEqual(results[0].overtime_minutes, 60)
-        self.assertEqual(len(issues), 1)
-        self.assertIn("未匹配", issues[0].message)
+        for raw_time, daily_status in (("09:30", "补卡审批通过"), ("09:30:59", "补卡审批通过"), ("09:30:59", "请假")):
+            with self.subTest(raw_time=raw_time, daily_status=daily_status):
+                workbook = valid_workbook()
+                raw, daily = workbook["原始记录"], workbook["每日统计"]
+                raw.delete_rows(5)
+                raw["D4"] = f"2026-08-03 {raw_time}"
+                daily["F5"], daily["H5"] = daily_status, "补卡审批通过"
+                daily["I5"] = (
+                    "事假08-03 10:00到08-03 12:00，补卡申请08-03 09:30到08-03 09:30，"
+                    "补卡申请08-03 20:00到08-03 20:00"
+                )
+                results, issues = self.analyze(workbook)
+                self.assertTrue(results[0].used_daily_fallback)
+                self.assertEqual(results[0].overtime_minutes, 60)
+                self.assertEqual(len(issues), 1)
+                self.assertIn("09:30", issues[0].message)
+                self.assertNotIn("20:00", issues[0].message)
+                self.assertIn("20:00", "；".join(results[0].notes))
 
     def test_partial_supplement_matches_keep_the_unmatched_request(self):
         workbook = valid_workbook()

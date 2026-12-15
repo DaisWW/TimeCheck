@@ -13,6 +13,13 @@ from .models import AttendanceData, InputIssue, OvertimeResult, person_key
 from .rules import OvertimeRule
 
 
+_DUPLICATE_PUNCH_REASONS = {
+    "打卡无效:已经打过卡了",
+    "打卡无效:已经打过卡了，上班时间以最早打卡时间为准",
+    "打卡无效:已经打过卡了，下班时间以最晚打卡时间为准",
+}
+
+
 class AttendanceAnalyzer:
     def __init__(self, config: AppConfig, *, stage: Callable[[str, str], None] | None = None):
         self._config = config
@@ -54,7 +61,9 @@ class AttendanceAnalyzer:
         """仅将已核对的提示写入当日备注，返回仍需处理的输入问题。"""
         if not data.input_issues:
             return []
-        by_day = {day.key: index for index, day in enumerate(data.daily_records)}
+        by_day = {
+            day.key: index for index, day in enumerate(data.daily_records) if results[index].review_punches
+        }
         pending: list[InputIssue] = []
         notes: dict[int, list[str]] = defaultdict(list)
         excluded_rows: dict[tuple[int, str], list[int]] = defaultdict(list)
@@ -62,7 +71,7 @@ class AttendanceAnalyzer:
         for issue in data.input_issues:
             key = (person_key(issue.user_id, issue.employee_name), issue.work_date)
             index = by_day.get(key)
-            if index is None or not results[index].punch_pair_complete:
+            if index is None:
                 pending.append(issue)
                 continue
             result = results[index]
@@ -71,7 +80,7 @@ class AttendanceAnalyzer:
                 if reason == "打卡无效:此记录已被更新":
                     excluded_rows[index, "被更新的无效旧打卡"].append(issue.source_row)
                     continue
-                if reason.partition("，")[0] == "打卡无效:已经打过卡了":
+                if reason in _DUPLICATE_PUNCH_REASONS:
                     if index not in matching_rows:
                         minutes = {p.minute for p in result.review_punches}
                         matching_rows[index] = {p.source_row for p in data.raw_punches[key] if p.minute in minutes}
@@ -97,17 +106,22 @@ class AttendanceAnalyzer:
             notes[index].append(
                 f"已自动排除 {len(rows)} 条{reason}（{self._config.sheets.raw_sheet}第 {'、'.join(map(str, rows))} 行）；当天有效打卡完整"
             )
-        for index, messages in notes.items():
-            if messages:
-                results[index] = replace(results[index], notes=results[index].notes + messages)
+        for index in by_day.values():
+            result = results[index]
+            results[index] = replace(result, notes=result.notes + notes[index], review_punches=())
         return pending
 
     @staticmethod
     def _match_supplements(
         requests: tuple[ApprovalParseIssue, ...], result: OvertimeResult, notes: list[str],
     ) -> list[ApprovalParseIssue]:
-        approved = {p.minute for p in result.review_punches if p.result == "补卡审批通过"}
-        on_leave = {p.minute for p in result.review_punches if p.result == "请假" and result.leave_work_minutes}
+        punches = result.review_punches
+        if result.used_daily_fallback and result.valid_raw_punch_count:
+            # 只有每日统计卡带方向。同分钟相差几秒时，核对状态以原始卡为准。
+            raw_minutes = {p.minute for p in punches if not p.direction}
+            punches = tuple(p for p in punches if not p.direction or p.minute not in raw_minutes)
+        approved = {p.minute for p in punches if p.result == "补卡审批通过"}
+        on_leave = {p.minute for p in punches if p.result == "请假" and result.leave_work_minutes}
         unmatched = []
         for item in dict.fromkeys(requests):
             if item.blocks_summary or item.start != item.end:
