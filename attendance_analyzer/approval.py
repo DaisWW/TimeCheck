@@ -3,24 +3,27 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 import re
 
+from .config import FIXED_APPROVAL_TYPES, LeaveConfig
 from .time_utils import minutes_between
 
 
-LEAVE_KEYWORDS = ("请假", "年假", "事假", "病假", "婚假", "调休", "外出", "出差")
-BUSINESS_ATTENDANCE_TYPES = frozenset({"外出", "出差"})
 APPROVAL_DATE = r"(?:(?:\d{4}-)?\d{1,2}-\d{1,2}|(?:\d{4}/)?\d{1,2}/\d{1,2})"
-APPROVAL_INTERVAL_RE = re.compile(
-    r"(?P<kind>加班|补卡申请|补卡|"
-    + "|".join(LEAVE_KEYWORDS)
-    + r")[:：\s]*"
+APPROVAL_INTERVAL = (
     rf"(?P<start_date>{APPROVAL_DATE})\s*"
     r"(?P<start_time>\d{1,2}:\d{2})\s*到\s*"
     rf"(?P<end_date>{APPROVAL_DATE})\s*"
     r"(?P<end_time>\d{1,2}:\d{2})"
     r"(?:\s*\d+(?:\.\d+)?(?:小时|分钟|天))?"
 )
+
+
+@lru_cache(maxsize=1)
+def _approval_pattern(leave: LeaveConfig) -> re.Pattern[str]:
+    kinds = FIXED_APPROVAL_TYPES + leave.types
+    return re.compile(r"(?P<kind>" + "|".join(map(re.escape, kinds)) + r")[:：\s]*" + APPROVAL_INTERVAL)
 
 
 @dataclass(frozen=True)
@@ -91,23 +94,23 @@ def overlapping_interval_minutes(
     return sum(minutes_between(left, right) for left, right in overlaps)
 
 
-def parse_approvals(text: str, year: int) -> ParsedApprovals:
+def parse_approvals(text: str, year: int, leave_config: LeaveConfig = LeaveConfig()) -> ParsedApprovals:
     if not text:
         return _EMPTY_APPROVALS
     overtime: list[OvertimeApprovalInterval] = []
     leave: list[LeaveApprovalInterval] = []
     issues: list[ApprovalParseIssue] = []
-    text = text.strip()
+    pattern = _approval_pattern(leave_config)
 
     for part in re.split(r"[，,；;\n]+", text):
         part = part.strip()
         if not part:
             continue
-        interval_match = APPROVAL_INTERVAL_RE.fullmatch(part)
+        interval_match = pattern.fullmatch(part)
         if interval_match is None:
             issues.append(
                 ApprovalParseIssue(
-                    message=f"审批无法完整解析：{part!r}。应为已知审批类型 + MM-DD HH:MM到MM-DD HH:MM，可附数字时长；多项用逗号、分号或换行分隔。",
+                    message=f"审批无法完整解析：{part!r}。请核对“考勤规则 → 请假”中的假别及时间格式。应为已知审批类型 + MM-DD HH:MM到MM-DD HH:MM，可附数字时长；多项用逗号、分号或换行分隔。",
                 )
             )
             continue

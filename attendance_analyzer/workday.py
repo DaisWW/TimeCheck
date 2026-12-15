@@ -3,14 +3,10 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, time, timedelta
 
-from .approval import BUSINESS_ATTENDANCE_TYPES, LeaveApprovalInterval, overlapping_interval_minutes
-from .config import AppConfig
+from .approval import LeaveApprovalInterval, overlapping_interval_minutes
+from .config import AppConfig, BUSINESS_ATTENDANCE_TYPES, LeaveConfig
 from .models import DailyAttendance, OvertimeResult
 from .time_utils import minutes_between, parse_shift_times
-
-
-NON_DEDUCTIBLE_LEAVE_TYPES = frozenset({"年假", "调休"})
-DEDUCTIBLE_LEAVE_TYPES = frozenset({"事假"})
 
 
 class WorkSchedule:
@@ -113,7 +109,7 @@ def _leave_segments(schedule: WorkSchedule, intervals: tuple[LeaveApprovalInterv
 
 
 def apply_leave(
-    result: OvertimeResult, schedule: WorkSchedule, intervals: tuple[LeaveApprovalInterval, ...]
+    result: OvertimeResult, schedule: WorkSchedule, intervals: tuple[LeaveApprovalInterval, ...], policy: LeaveConfig,
 ) -> OvertimeResult:
     """请假与因公出勤按时间顺序共用每日上限，工资分类只覆盖计入的分钟。"""
     remaining = schedule.work_minutes
@@ -129,7 +125,7 @@ def apply_leave(
             business_overlap += available
         if len(leave) > 1:
             overlap_minutes += available
-            overlap_types.add("/".join(sorted(leave, key=lambda kind: (kind not in NON_DEDUCTIBLE_LEAVE_TYPES, kind))))
+            overlap_types.add("/".join(sorted(leave, key=lambda kind: (kind not in policy.non_deductible, kind))))
         minutes = min(available, remaining)
         if not minutes:
             continue
@@ -142,9 +138,9 @@ def apply_leave(
         if len(leave) > 1:
             counted_overlap += minutes
             unclassified += minutes
-        elif leave & NON_DEDUCTIBLE_LEAVE_TYPES:
+        elif not leave.isdisjoint(policy.non_deductible):
             non_deductible += minutes
-        elif leave & DEDUCTIBLE_LEAVE_TYPES:
+        elif not leave.isdisjoint(policy.deductible):
             deductible += minutes
         else:
             unclassified += minutes
@@ -153,9 +149,9 @@ def apply_leave(
     overlap_text = "、".join(sorted(overlap_types))
     if business_overlap:
         reasons.append(f"请假与外出/出差重叠 {business_overlap} 分钟，重叠部分先计请假，请 HR 核对审批。")
-    unknown = minutes_by_type.keys() - NON_DEDUCTIBLE_LEAVE_TYPES - DEDUCTIBLE_LEAVE_TYPES
-    if unknown:
-        reasons.append(f"{'、'.join(sorted(unknown))}的工资分类未确认，请 HR 确认。")
+    pending = minutes_by_type.keys() & policy.review
+    if pending:
+        reasons.append(f"{'、'.join(sorted(pending))}的工资分类未确认，请 HR 确认。")
     if overlap_minutes:
         impact = f"其中 {counted_overlap} 分钟计入有效请假，工资分类待确认" if counted_overlap else "重叠部分在每日上限外，未计入有效请假"
         reasons.append(f"不同请假类型区间重叠 {overlap_minutes} 分钟（{overlap_text}），{impact}，请 HR 确认。")

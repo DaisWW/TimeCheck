@@ -7,7 +7,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.utils.datetime import CALENDAR_MAC_1904, CALENDAR_WINDOWS_1900
 
 from attendance_analyzer.analyzer import AttendanceAnalyzer
-from attendance_analyzer.config import AppConfig
+from attendance_analyzer.config import AppConfig, LeaveConfig
 from attendance_analyzer.excel_reader import DingTalkWorkbookReader, WorkbookInputError
 from attendance_analyzer.report_writer import OvertimeReportWriter
 from attendance_analyzer.time_utils import combine_date_time, parse_date_text, parse_datetime, parse_time
@@ -328,6 +328,51 @@ class InputIssueResolutionTest(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual([r.leave_work_minutes for r in results], [330, 0, 450, 180, 0])
         self.assertIn("跨天请假", "".join(results[3].notes))
+
+    def test_paternity_leave_is_paid_only_for_scheduled_days_in_this_export(self):
+        workbook = valid_workbook()
+        daily = workbook["每日统计"]
+        daily.delete_rows(5)
+        daily.append([])  # 保留第 4 行子表头。
+        workbook["原始记录"].delete_rows(4, 2)
+        approval = "陪产假11-16 09:30到12-04 18:30 15天"
+        for day in range(16, 31):
+            rest = day in (21, 22, 28, 29)
+            shift = "休息" if rest else "A 09:30-18:30"
+            status = "" if rest else "请假"
+            daily.append(["Alice", "u1", date(2026, 11, day), shift, "", status, "", status, approval])
+
+        results, issues = self.analyze(workbook)
+
+        self.assertEqual(issues, [])
+        self.assertEqual(len(results), 15)
+        self.assertEqual(sum(r.leave_non_deductible_minutes for r in results), 4950)
+        for result in results:
+            minutes = 0 if result.shift == "休息" else 450
+            self.assertEqual(result.leave_minutes_by_type, {"陪产假": 450} if minutes else {})
+            self.assertEqual(result.leave_work_minutes, minutes)
+            self.assertEqual(result.leave_non_deductible_minutes, minutes)
+            self.assertEqual(result.leave_deductible_minutes, 0)
+            self.assertEqual(result.leave_unclassified_minutes, 0)
+            self.assertFalse(result.leave_review_reason)
+
+    def test_configured_leave_is_matched_literally_and_only_approval_counts(self):
+        workbook = valid_workbook()
+        daily, raw = workbook["每日统计"], workbook["原始记录"]
+        daily["F5"] = raw["E4"] = "测试假(A)"
+        daily["I5"] = "测试假(A)08-03 10:00到08-03 12:00"
+        daily.append(["Alice", "u1", "26-08-04", "A 09:30-18:30", "09:30", "测试假(A)", "19:00", "正常", ""])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "attendance.xlsx"
+            workbook.save(path)
+            workbook.close()
+            config = AppConfig(leave=LeaveConfig(deductible=("测试假(A)",)))
+            approved, status_only = AttendanceAnalyzer(config).analyze_overtime(path)
+            self.assertEqual(approved.leave_deductible_minutes, 120)
+            self.assertEqual(approved.leave_minutes_by_type, {"测试假(A)": 120})
+            self.assertEqual(status_only.leave_work_minutes, 0)
+            with self.assertRaisesRegex(WorkbookInputError, "审批无法完整解析"):
+                AttendanceAnalyzer(AppConfig()).analyze_overtime(path)
 
     def test_raw_card_priority_and_single_raw_card_combines_with_daily(self):
         for count in (1, 2):

@@ -5,7 +5,7 @@ import unittest
 
 from openpyxl import Workbook, load_workbook
 
-from attendance_analyzer.config import AppConfig, RestDayConfig
+from attendance_analyzer.config import AppConfig, LeaveConfig, RestDayConfig
 from attendance_analyzer.models import DailyAttendance, InputIssue, OvertimeResult, PunchRecord
 from attendance_analyzer.rules import OvertimeRule
 from attendance_analyzer.report_review import supplement_punch_issue
@@ -91,6 +91,32 @@ class OvertimeReportWriterTest(unittest.TestCase):
                     self.assertEqual(workbook["异常数据"]["A2"].value, "待补卡" if missing else "未发现异常数据")
                 finally:
                     workbook.close()
+
+    def test_configured_leave_categories_match_details_overview_and_settings(self):
+        config = AppConfig(leave=LeaveConfig(non_deductible=("陪产假", "测试假")))
+        day = DailyAttendance(
+            "Alice", "u1", date(2026, 11, 16), "A 09:30-18:30",
+            approval_text="陪产假11-16 09:30到11-16 12:00，测试假11-16 13:30到11-16 18:30",
+        )
+        result = OvertimeRule(config).calculate(day, [])
+        self.assertIsNone(supplement_punch_issue(result, config))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.xlsx"
+            OvertimeReportWriter(config).write(path, [result])
+            book = load_workbook(path, data_only=True)
+            try:
+                overview = dict(zip(*book["总览"].values))
+                detail = dict(zip(*book["Alice"].values))
+                self.assertEqual(overview["请假时间（不扣工资）（分钟）"], 450)
+                self.assertEqual(overview["请假时间（扣工资）（分钟）"], 0)
+                self.assertEqual(overview["工资分类待确认请假（分钟）"], 0)
+                self.assertEqual(overview["陪产假分钟(不扣)"], 150)
+                self.assertEqual(detail["陪产假分钟"], 150)
+                self.assertEqual(detail["测试假分钟"], 300)
+                self.assertEqual(dict(book["配置"].values)["不扣工资请假类型"], "陪产假、测试假")
+                self.assertEqual(book["待审核清单"]["A2"].value, "未发现待审核记录")
+            finally:
+                book.close()
 
     def test_configured_holiday_without_attendance_does_not_require_punches(self):
         config = AppConfig(rest_day=RestDayConfig(holiday_dates=(date(2026, 10, 1),)))
@@ -401,8 +427,8 @@ class OvertimeReportWriterTest(unittest.TestCase):
         self.assertEqual(values["迟到时间（分钟）"], 45)
         self.assertEqual(values["迟到计入时间（分钟）"], 10)
         self.assertIn("加班时间（分钟）", values)
-        self.assertIn("请假时间（调休、年假）（分钟）", values)
-        self.assertIn("请假时间（其他）（分钟）", values)
+        self.assertIn("请假时间（不扣工资）（分钟）", values)
+        self.assertIn("请假时间（扣工资）（分钟）", values)
 
 
 if __name__ == "__main__":

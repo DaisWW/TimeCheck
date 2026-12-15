@@ -17,8 +17,11 @@ class OvertimeRule:
     def calculate(
         self, day: DailyAttendance, raw_punches: list[PunchRecord], *, carried_leave: tuple[LeaveApprovalInterval, ...] = ()
     ) -> OvertimeResult:
+        if day.leave_config != self._config.leave:
+            day = replace(day, leave_config=self._config.leave)
         schedule = WorkSchedule(day, self._config)
-        leave = day.approvals.leave
+        approvals = day.approvals
+        leave = approvals.leave
         inherited = tuple(item for item in carried_leave if item not in leave) if carried_leave else ()
         leave += inherited
         result = self._daily_result(day, raw_punches, schedule, leave)
@@ -26,7 +29,7 @@ class OvertimeRule:
             return result
 
         if leave:
-            result = apply_leave(result, schedule, leave)
+            result = apply_leave(result, schedule, leave, self._config.leave)
         if schedule.count_overtime and result.punch_pair_complete:
             if schedule.day_type == "工作日":
                 result = self._calculate_workday(result, schedule)
@@ -41,7 +44,7 @@ class OvertimeRule:
         if schedule.holiday:
             note = f"公司放假：{schedule.period}；{schedule.holiday.note}".rstrip("；")
             result = replace(result, notes=result.notes + [note])
-        return self._apply_approval_check(result, schedule, day.approvals.overtime)
+        return self._apply_approval_check(result, schedule, approvals.overtime)
 
     def _select_punches(
         self, day: DailyAttendance, raw: list[PunchRecord]

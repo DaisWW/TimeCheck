@@ -5,6 +5,7 @@ from datetime import date, datetime
 from functools import cached_property
 
 from .approval import ParsedApprovals, parse_approvals
+from .config import LeaveConfig
 from .time_utils import combine_date_time
 
 
@@ -35,6 +36,7 @@ class DailyAttendance:
     approval_text: str = ""
     source_row: int = 0
     additional_punches: tuple[tuple[str, str], ...] = ()
+    leave_config: LeaveConfig = field(default_factory=LeaveConfig, kw_only=True, repr=False)
 
     @property
     def key(self) -> tuple[str, date]:
@@ -42,7 +44,7 @@ class DailyAttendance:
 
     @cached_property
     def approvals(self) -> ParsedApprovals:
-        return parse_approvals(self.approval_text, self.work_date.year)
+        return parse_approvals(self.approval_text, self.work_date.year, self.leave_config)
 
     @property
     def punch_fields(self) -> tuple[tuple[str, str], ...]:

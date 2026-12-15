@@ -13,8 +13,7 @@ from openpyxl.worksheet._reader import WorksheetReader
 from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 from openpyxl.worksheet.worksheet import Worksheet
 
-from .approval import LEAVE_KEYWORDS
-from .config import AppConfig
+from .config import AppConfig, PUNCH_RESULTS
 from .models import AttendanceData, DailyAttendance, InputIssue, PunchRecord, person_key
 from .models import fallback_punches as fallback_punches
 from .time_utils import combine_date_time, parse_date_text, parse_datetime, parse_shift_times
@@ -26,9 +25,6 @@ DAILY_FIELDS = (
 )
 PUNCH_PREFIXES = ("上班1", "下班1", "上班2", "下班2", "上班3", "下班3")
 RAW_FIELDS = ("姓名", "UserId", "考勤日期", "打卡时间", "打卡结果")
-PUNCH_RESULTS = frozenset((
-    "正常", "迟到", "早退", "严重迟到", "旷工迟到", "缺卡", "未打卡", "补卡审批通过", *LEAVE_KEYWORDS,
-))
 
 
 class WorkbookInputError(ValueError):
@@ -77,6 +73,7 @@ class _InputRow:
 class DingTalkWorkbookReader:
     def __init__(self, config: AppConfig):
         self._config = config
+        self._punch_results = PUNCH_RESULTS.union(config.leave.types)
 
     def read(self, path: Path) -> AttendanceData:
         # 不使用公式缓存，避免公式或未缓存的结果被当作空白输入。
@@ -124,6 +121,7 @@ class DingTalkWorkbookReader:
             day = DailyAttendance(
                 employee_name=row.name, user_id=row.user_id, work_date=row.work_date,
                 shift=values["班次"], approval_text=values["关联的审批单"], source_row=row.number,
+                leave_config=self._config.leave,
                 start_time_text=values["上班1打卡时间"], start_result=values["上班1打卡结果"],
                 end_time_text=values["下班1打卡时间"], end_result=values["下班1打卡结果"],
                 # 缺列时保留方向位置，只有下班2时不能识别成上班2。
@@ -244,7 +242,7 @@ class DingTalkWorkbookReader:
                     parse_shift_times(value)
                 except ValueError as error:
                     message = str(error)
-            elif field.endswith("打卡结果") and value not in PUNCH_RESULTS:
+            elif field.endswith("打卡结果") and value not in self._punch_results:
                 if (value or field == "打卡结果") and not value.startswith(self._config.overtime.invalid_punch_prefixes):
                     message = "未知或空的打卡结果，不能默认作为有效打卡。"
             if message:

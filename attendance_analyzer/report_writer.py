@@ -19,10 +19,8 @@ from .config import AppConfig
 from .models import InputIssue, OvertimeResult
 from .report_review import ReviewedDay, review_day, review_type, summary_status
 from .time_utils import fmt_dt, fmt_time
-from .workday import NON_DEDUCTIBLE_LEAVE_TYPES
 
 
-KNOWN_LEAVE_TYPES = ("年假", "调休", "事假", "病假", "婚假", "外出", "出差", "请假")
 INVALID_SHEET_CHARS = re.compile(r"[\\/*?:\[\]]")
 
 HEADER_FILL = PatternFill("solid", fgColor="1F4E78")
@@ -98,14 +96,14 @@ class OvertimeReportWriter:
         with ZipFile(output_path, "w", ZIP_DEFLATED, allowZip64=True, compresslevel=1) as archive:
             ExcelWriter(workbook, archive).save()
 
-    @staticmethod
     def _write_overview(
+        self,
         sheet,
         grouped: dict[tuple[str, str], list[ReviewedDay]],
         issues_by_employee: dict[tuple[str, str], list[InputIssue]],
         dates: list[date],
     ) -> None:
-        leave_types = _leave_types(chain.from_iterable(grouped.values()))
+        leave_types = self._leave_types(chain.from_iterable(grouped.values()))
         legacy_headers = [
             "姓名", "UserId", "统计期间", "统计状态", "记录天数", "有效统计天数",
             "加班天数", "加班总分钟", "加班总小时", "工作日加班分钟", "休息日加班分钟",
@@ -113,7 +111,7 @@ class OvertimeReportWriter:
             "请假有效分钟(扣午休)",
         ]
         legacy_headers.extend(
-            f"{kind}分钟" + ("(不扣)" if kind in NON_DEDUCTIBLE_LEAVE_TYPES else "")
+            f"{kind}分钟" + ("(不扣)" if kind in self._config.leave.non_deductible else "")
             for kind in leave_types
         )
         legacy_headers.extend([
@@ -127,7 +125,7 @@ class OvertimeReportWriter:
             "加班时间（分钟）", "加班时间（小时）",
             "工作日加班时间（分钟）", "休息日加班时间（分钟）", "节假日加班时间（分钟）",
             "待审核加班时间（分钟）",
-            "请假时间（分钟）", "请假时间（调休、年假）（分钟）", "请假时间（其他）（分钟）",
+            "请假时间（分钟）", "请假时间（不扣工资）（分钟）", "请假时间（扣工资）（分钟）",
             "请假重叠时间（分钟）",
             "迟到次数（原始）", "迟到时间（分钟）", "请假抵扣时间（分钟）",
             "迟到次数（规则后）", "迟到宽限时间（分钟）", "迟到计入次数", "迟到计入时间（分钟）",
@@ -181,6 +179,12 @@ class OvertimeReportWriter:
         for column in range(visible_columns + 1, sheet.max_column + 1):
             sheet.column_dimensions[get_column_letter(column)].hidden = True
 
+    def _leave_types(self, days: Iterable[ReviewedDay]) -> list[str]:
+        found = {kind for day in days for kind in day.result.leave_minutes_by_type}
+        ordered = [kind for kind in self._config.leave.types if kind in found]
+        ordered.extend(sorted(found.difference(ordered)))
+        return ordered
+
     def _write_employee_detail(
         self,
         sheet,
@@ -188,7 +192,7 @@ class OvertimeReportWriter:
         input_issues: list[InputIssue],
         dates: list[date],
     ) -> None:
-        leave_types = _leave_types(days)
+        leave_types = self._leave_types(days)
         headers = [
             "日期", "星期", "班次", "日类型", "每日统计上班打卡", "上班打卡结果",
             "每日统计下班打卡", "下班打卡结果", "首个有效打卡", "最后有效打卡",
@@ -468,8 +472,9 @@ class OvertimeReportWriter:
             ("休息班次关键字", "、".join(workday.rest_shift_keywords)),
             ("缺卡处理", "待补卡日不计加班，已知上班时间的迟到照常分配宽限和计扣。补卡后重新导出统计。"),
             ("请假处理", "按有效工作时段扣除午休，请假与同日加班独立统计"),
-            ("不扣工资请假类型", "年假、调休"),
-            ("其他请假类型", "事假计入扣工资；病假、婚假、通用请假暂不分类并交 HR 审核；未知审批类型报错"),
+            ("不扣工资请假类型", "、".join(self._config.leave.non_deductible) or "无"),
+            ("扣工资请假类型", "、".join(self._config.leave.deductible) or "无"),
+            ("工资分类待审核请假类型", "、".join(self._config.leave.review) or "无"),
             ("外出/出差", "按有效工作时段统计出勤，与请假重叠部分先计请假并报异常"),
             ("请假时间依据", "按工作范围裁切，扣午休和重复时段后，请假和外出、出差按时间先后共用每日工作分钟上限"),
             ("请假休息日", "休息日和节假日不计请假分钟"),
@@ -535,13 +540,6 @@ def _unique_sheet_name(name: str, used: set[str], index: int) -> str:
         suffix += 1
     used.add(candidate)
     return candidate
-
-
-def _leave_types(days: Iterable[ReviewedDay]) -> list[str]:
-    found = {kind for day in days for kind in day.result.leave_minutes_by_type}
-    ordered = [kind for kind in KNOWN_LEAVE_TYPES if kind in found]
-    ordered.extend(sorted(found - set(ordered)))
-    return ordered
 
 
 def _summary_items(days: Iterable[ReviewedDay]) -> tuple[list[OvertimeResult], int, int]:

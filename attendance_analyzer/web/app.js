@@ -653,6 +653,7 @@ function fieldInput(key, value) {
       }),
     );
   } else if (
+    key.startsWith("leave.") ||
     key.endsWith("holiday_dates") ||
     key.endsWith("invalid_punch_prefixes")
   ) {

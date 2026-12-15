@@ -11,6 +11,37 @@ from .company_calendar import CompanyHoliday, parse_company_holidays
 from .time_utils import parse_date_text, parse_time
 
 
+BUSINESS_ATTENDANCE_TYPES = frozenset({"外出", "出差"})
+FIXED_APPROVAL_TYPES = ("加班", "补卡申请", "补卡", *BUSINESS_ATTENDANCE_TYPES)
+PUNCH_RESULTS = frozenset({
+    "正常", "迟到", "早退", "严重迟到", "旷工迟到", "缺卡", "未打卡", "补卡审批通过", *BUSINESS_ATTENDANCE_TYPES,
+})
+
+
+@dataclass(frozen=True)
+class LeaveConfig:
+    non_deductible: tuple[str, ...] = ("年假", "调休", "陪产假")
+    deductible: tuple[str, ...] = ("事假",)
+    review: tuple[str, ...] = ("病假", "婚假", "请假")
+
+    @property
+    def types(self) -> tuple[str, ...]:
+        return self.non_deductible + self.deductible + self.review
+
+    def validate(self, invalid_punch_prefixes: tuple[str, ...]) -> None:
+        seen = set()
+        for item in fields(self):
+            key = f"leave.{item.name}"
+            for name in getattr(self, item.name):
+                if name in seen:
+                    raise _ConfigValidationError(f"{key} 假别“{name}”重复，每种假别只能填写一次", key)
+                if name in PUNCH_RESULTS or name in FIXED_APPROVAL_TYPES or name.startswith(invalid_punch_prefixes):
+                    raise _ConfigValidationError(f"{key} 假别“{name}”与其他审批或打卡状态冲突", key)
+                if name != name.strip() or name.startswith("=") or re.search(r"[:：,，、;；\r\n]", name):
+                    raise _ConfigValidationError(f"{key} 假别“{name}”含首尾空格、分隔符或公式", key)
+                seen.add(name)
+
+
 @dataclass(frozen=True)
 class SheetConfig:
     daily_sheet: str = "每日统计"
@@ -69,6 +100,7 @@ class AppConfig:
     rest_day: RestDayConfig = field(default_factory=RestDayConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
     company_holidays: tuple[CompanyHoliday, ...] = ()
+    leave: LeaveConfig = field(default_factory=LeaveConfig)
 
     def company_holiday_on(self, work_date: date) -> CompanyHoliday | None:
         return next((item for item in self.company_holidays if item.work_date == work_date), None)
@@ -134,6 +166,7 @@ class AppConfig:
                 temporary.unlink(missing_ok=True)
 
     def validate(self) -> None:
+        self.leave.validate(self.overtime.invalid_punch_prefixes)
         if not self.sheets.daily_sheet.strip() or not self.sheets.raw_sheet.strip():
             raise _ConfigValidationError("工作表名称不能为空", "sheets.daily_sheet", "sheets.raw_sheet")
         if self.sheets.daily_sheet == self.sheets.raw_sheet:
@@ -173,6 +206,7 @@ _SECTION_TYPES = {
     "workday": WorkdayConfig,
     "overtime": OvertimeConfig,
     "rest_day": RestDayConfig,
+    "leave": LeaveConfig,
     "report": ReportConfig,
 }
 
@@ -201,6 +235,9 @@ RULE_FIELDS = (
     ('rest_day', 'holiday_dates', '非工作日', '法定节假日日期', '仅填写法定节假日；例如2026-10-01;2026-10-02；留空表示未配置；调休工作日以班次为准'),
     ('rest_day', 'dinner_break_start', '非工作日', '晚餐开始时间', '非工作日晚餐扣除时段的起点；格式为18:30'),
     ('rest_day', 'dinner_break_minutes', '非工作日', '晚餐扣除分钟', '填0表示不扣非工作日晚餐；需要扣半小时则填30'),
+    ('leave', 'non_deductible', '请假', '不扣工资的假别', '填写钉钉审批中的假别原名，多个名称用分号分隔。每种假别只填一次。'),
+    ('leave', 'deductible', '请假', '扣工资的假别', '有效请假分钟计入扣工资请假。多个名称用分号分隔。'),
+    ('leave', 'review', '请假', '工资分类待审核的假别', '单列有效请假分钟，交 HR 核对。未在这三组填写的假别会阻止统计。'),
     ('report', 'output_suffix', '报表', '输出文件后缀', '接在原考勤文件名后；必须以.xlsx结尾且不能包含路径'),
 )
 

@@ -34,6 +34,11 @@
     "dinner_break_start": "18:30:00",
     "dinner_break_minutes": 0
   },
+  "leave": {
+    "non_deductible": ["年假", "调休", "陪产假"],
+    "deductible": ["事假"],
+    "review": ["病假", "婚假", "请假"]
+  },
   "report": {
     "output_suffix": "_加班分析.xlsx"
   },

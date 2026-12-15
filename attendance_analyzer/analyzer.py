@@ -6,8 +6,8 @@ from dataclasses import replace
 from datetime import datetime, time
 from pathlib import Path
 
-from .approval import BUSINESS_ATTENDANCE_TYPES, LeaveApprovalInterval
-from .config import AppConfig
+from .approval import LeaveApprovalInterval
+from .config import AppConfig, BUSINESS_ATTENDANCE_TYPES
 from .excel_reader import DingTalkWorkbookReader
 from .models import AttendanceData, InputIssue, OvertimeResult, person_key
 from .rules import OvertimeRule

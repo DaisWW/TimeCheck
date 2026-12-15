@@ -70,6 +70,12 @@ class ConfigTest(unittest.TestCase):
             ("workday", "flex_start_begin", "25:00", "时间"),
             ("workday", "flex_start_begin", "10:01", "早于"),
             ("workday", "rest_shift_keywords", [""], "非空"),
+            ("leave", "review", ["婚假", "婚假"], "重复"),
+            ("leave", "deductible", ["年假"], "重复"),
+            ("leave", "non_deductible", ["加班"], "冲突"),
+            ("leave", "review", ["补卡申请"], "冲突"),
+            ("leave", "review", ["打卡无效:异常"], "冲突"),
+            ("leave", "review", ["测试假;其他假"], "分隔符"),
             ("rest_day", "holiday_dates", ["2026-02-30"], "日期"),
             ("rest_day", "holiday_dates", ["26-10-01"], "YYYY-MM-DD"),
             ("rest_day", "holiday_dates", [1], "非空字符串"),
@@ -86,7 +92,7 @@ class ConfigTest(unittest.TestCase):
                 self.assertIn(fragment, str(raised.exception))
 
     def test_missing_and_unknown_keys_are_rejected_instead_of_using_defaults(self):
-        for section in (None, "workday"):
+        for section in (None, "workday", "leave"):
             for mode in ("missing", "unknown"):
                 with self.subTest(section=section, mode=mode):
                     data = AppConfig().to_dict()
