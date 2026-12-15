@@ -312,7 +312,7 @@ class WebSettingsTest(unittest.TestCase):
     def test_rule_save_preserves_latest_holidays_and_reopens(self):
         form = self.ok(self.api.get_settings("rules"))
         self.assertEqual(len(form["fields"]), 27)
-        self.assertEqual(form["values"]["leave.non_deductible"], "年假;调休;陪产假")
+        self.assertEqual(form["values"]["leave.non_deductible"], "年假;调休;陪产假;婚假")
         self.assertEqual(form["values"]["workday.punch_pair_min_gap_minutes"], "30")
         self.assertEqual(form["values"]["workday.require_overtime_approval"], "否")
         changed = replace(AppConfig(), company_holidays=(CompanyHoliday(date(2026, 10, 19), "上午", "活动"),))

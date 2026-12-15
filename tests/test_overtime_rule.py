@@ -231,6 +231,20 @@ class OvertimeRuleTest(unittest.TestCase):
         self.assertEqual(sum(item.leave_work_minutes for item in results), 2250)
         self.assertTrue(all(item.leave_work_minutes == 0 for item in results if item.work_date.weekday() >= 5))
 
+    def test_marriage_leave_is_fully_paid_across_a_weekend(self):
+        rule = OvertimeRule(AppConfig())
+        for day in range(4, 11):
+            with self.subTest(day=day):
+                rest = day in (7, 8)
+                result = rule.calculate(DailyAttendance(
+                    "Alice", "u1", date(2026, 11, day), "休息" if rest else "A 09:30-18:30",
+                    approval_text="婚假11-04 09:30到11-10 18:30 5天",
+                ), [])
+                self.assertEqual(result.leave_non_deductible_minutes, 0 if rest else 450)
+                self.assertEqual(result.leave_deductible_minutes, 0)
+                self.assertEqual(result.leave_unclassified_minutes, 0)
+                self.assertFalse(result.leave_review_reason)
+
     def test_business_trip_is_attendance_and_sick_leave_wage_classification_is_pending(self):
         rule = OvertimeRule(AppConfig())
         for kind in ("外出", "出差"):
@@ -242,7 +256,7 @@ class OvertimeRuleTest(unittest.TestCase):
                 self.assertEqual(result.business_attendance_minutes, 180)
                 self.assertEqual(result.leave_work_minutes, 0)
                 self.assertEqual(result.leave_deductible_minutes, 0)
-        for kind in ("病假", "婚假", "请假"):
+        for kind in ("病假", "请假"):
             with self.subTest(kind=kind):
                 result = rule.calculate(DailyAttendance(
                     "Alice", "u1", date(2026, 8, 3), "A 09:30-18:30",
